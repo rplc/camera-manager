@@ -1,0 +1,79 @@
+{
+  "mqtt": {
+    "host": "192.168.123.123",
+    "port": 1883,
+    "username": "",
+    "password": "",
+    "client_id": "pi-camera-monitor",
+    "keepalive_seconds": 30,
+    "topic_prefix": "cameras"
+  },
+  "cameras": [
+    {
+      "id": "wz-couch",
+      "input_url": "rtsp://USER:PASSWORD@CAMERA_IP:554/ch0",
+      "enabled": true,
+      "live_audio_analysis": true
+    },
+    {
+      "id": "camera2",
+      "input_url": "rtsp://USER:PASSWORD@CAMERA2_IP:554/ch0",
+      "enabled": true,
+      "live_audio_analysis": true
+    },
+    {
+      "id": "camera3",
+      "input_url": "rtsp://USER:PASSWORD@CAMERA3_IP:554/ch0",
+      "enabled": true,
+      "live_audio_analysis": true
+    }
+  ],
+  "storage": {
+    "recordings_dir": "/mnt/omv/cameras/recordings",
+    "highlights_dir": "/mnt/omv/cameras/highlights",
+    "database_path": "/var/lib/pi-camera-monitor/state.sqlite3",
+    "segment_seconds": 300,
+    "recording_container": "mp4"
+  },
+  "audio": {
+    "enabled": false,
+    "sample_rate": 8000,
+    "analysis_window_seconds": 1.0,
+    "minimum_rms": 1800,
+    "spike_multiplier": 3.0,
+    "baseline_seconds": 60,
+    "cooldown_seconds": 120,
+    "telegram_enabled": true
+  },
+  "motion": {
+    "analysis_fps": 1,
+    "width": 320,
+    "motion_fraction_threshold": 0.018,
+    "min_event_seconds": 1,
+    "merge_gap_seconds": 5,
+    "pre_roll_seconds": 8,
+    "post_roll_seconds": 12,
+    "min_clip_seconds": 8,
+    "warmup_frames": 10
+  },
+  "telegram": {
+    "bot_token": "PUT_BOT_TOKEN_HERE",
+    "chat_id": "PUT_CHAT_ID_HERE",
+    "link_base_url": "",
+    "send_no_motion_notice": false
+  },
+  "cleanup": {
+    "enabled": false,
+    "source_video_hours_after_notification": 48,
+    "highlight_video_days": 7,
+    "delete_source_if_no_highlight": false
+  },
+  "runtime": {
+    "ffmpeg_path": "/usr/bin/ffmpeg",
+    "log_level": "INFO",
+    "ffmpeg_log_level": "warning",
+    "shutdown_timeout_seconds": 20,
+    "recording_stale_seconds": 30,
+    "analysis_settle_seconds": 120
+  }
+}

@@ -1,0 +1,3 @@
+# Example: run offline motion analysis nightly at 03:30
+# Edit with: crontab -e
+30 3 * * * cd /opt/pi-camera-monitor && /opt/pi-camera-monitor/.venv/bin/python analyze_highlights.py --config /opt/pi-camera-monitor/config.json >> /var/log/pi-camera-analyzer.log 2>&1
