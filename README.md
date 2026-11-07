@@ -57,10 +57,10 @@ Check that the service user can create files there.
 
 ## MQTT topics
 
-For camera ID `wz-couch`:
+For camera ID `couch`:
 
-- Command: `cameras/wz-couch/rec/cmd`
-- State: `cameras/wz-couch/rec/state`
+- Command: `cameras/couch/rec/cmd`
+- State: `cameras/couch/rec/state`
 
 Payloads accepted by `camera_guard.py` (case-insensitive): `START`, `STOP`, `STATUS`.
 `START` starts a stream-copy FFmpeg segment recording. `STOP` terminates FFmpeg gracefully
@@ -90,7 +90,9 @@ Segment size depends on the camera bitrate and `segment_seconds`.
 The live audio monitor is an optional separate FFmpeg connection. It samples mono PCM at
 8 kHz and compares one-second RMS loudness against an adaptive baseline. It is **not a bark
 classifier**: music, sudden TV sounds, impacts and barking can all trigger it. Tune
-`minimum_rms`, `spike_multiplier` and `cooldown_seconds` with real samples.
+`minimum_rms` (minimum dbm for alarm), `spike_multiplier` (loudness must reach x time
+background loudness) and `cooldown_seconds` (time between the same camera sends a
+notification) with real samples.
 
 To enable it:
 1. Verify a single camera can be recorded reliably.
@@ -127,7 +129,7 @@ or VPN-reachable endpoint.
 1. Use one camera, `enabled: true`; disable the other two.
 2. Set `live_audio_analysis: false`, `audio.enabled: false`, and `cleanup.enabled: false`.
 3. Test MQTT from a client:
-   `mosquitto_pub -h 192.168.5.212 -t cameras/wz-couch/rec/cmd -m STATUS`
+   `mosquitto_pub -h 192.168.5.212 -t cameras/couch/rec/cmd -m STATUS`
 4. Start the service in a terminal and observe logs.
 5. Send `START`, record 1–2 minutes, then send `STOP`.
 6. Confirm the MP4 plays and audio is present.

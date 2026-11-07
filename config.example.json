@@ -10,20 +10,20 @@
   },
   "cameras": [
     {
-      "id": "wz-couch",
-      "input_url": "rtsp://USER:PASSWORD@CAMERA_IP:554/ch0",
+      "id": "couch",
+      "input_url": "http://192.168.5....:8080/ch0.mp4?token=...",
       "enabled": true,
       "live_audio_analysis": true
     },
     {
-      "id": "camera2",
-      "input_url": "rtsp://USER:PASSWORD@CAMERA2_IP:554/ch0",
+      "id": "kitchen",
+      "input_url": "http://192.168.5....:8080/ch0.mp4?token=...",
       "enabled": true,
       "live_audio_analysis": true
     },
     {
-      "id": "camera3",
-      "input_url": "rtsp://USER:PASSWORD@CAMERA3_IP:554/ch0",
+      "id": "corridor",
+      "input_url": "http://192.168.5....:8080/ch0.mp4?token=...",
       "enabled": true,
       "live_audio_analysis": true
     }
@@ -36,13 +36,13 @@
     "recording_container": "mp4"
   },
   "audio": {
-    "enabled": false,
+    "enabled": true,
     "sample_rate": 8000,
     "analysis_window_seconds": 1.0,
-    "minimum_rms": 1800,
-    "spike_multiplier": 3.0,
-    "baseline_seconds": 60,
-    "cooldown_seconds": 120,
+    "minimum_rms": 400,
+    "spike_multiplier": 2.0,
+    "baseline_seconds": 20,
+    "cooldown_seconds": 20,
     "telegram_enabled": true
   },
   "motion": {
