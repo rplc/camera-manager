@@ -11,19 +11,22 @@
   "cameras": [
     {
       "id": "couch",
-      "input_url": "http://192.168.5....:8080/ch0.mp4?token=...",
+      "video_main_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch0",
+      "video_sub_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch1",
       "enabled": true,
       "live_audio_analysis": true
     },
     {
       "id": "kitchen",
-      "input_url": "http://192.168.5....:8080/ch0.mp4?token=...",
+      "video_main_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch0",
+      "video_sub_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch1",
       "enabled": true,
       "live_audio_analysis": true
     },
     {
       "id": "corridor",
-      "input_url": "http://192.168.5....:8080/ch0.mp4?token=...",
+      "video_main_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch0",
+      "video_sub_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch1",
       "enabled": true,
       "live_audio_analysis": true
     }
@@ -74,6 +77,13 @@
     "ffmpeg_log_level": "warning",
     "shutdown_timeout_seconds": 20,
     "recording_stale_seconds": 30,
-    "analysis_settle_seconds": 120
+    "analysis_settle_seconds": 120,
+    "screenshot_timeout_seconds": 10,
+    "recording_startup_wait_seconds": 3,
+    "rtsp_transport": "tcp",
+    "analyzeduration": 10000000,
+    "probesize": 20000000,
+    "reconnect_initial_seconds": 5,
+    "reconnect_max_seconds": 60
   }
 }

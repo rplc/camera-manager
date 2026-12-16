@@ -18,10 +18,19 @@ with one camera and a local test directory before enabling all cameras or automa
 
 ## Important: stream URL and audio
 
-The configured `input_url` is only an example. Replace it with the exact URL that VLC
-successfully opens. Thingino URLs vary by build/configuration. If your working stream is
-HTTP fragmented MP4 rather than RTSP, put that exact URL here. FFmpeg can usually read
-both, but the input format and reconnect behavior differ.
+Each camera has two stream URLs: `video_main_url` is the main stream (normally Thingino
+`ch0`, 1920×1080) used for recording and high-resolution alert screenshots.
+`video_sub_url` is the lower-resolution substream (normally `ch1`), used for the live
+audio monitor to avoid opening another full-resolution stream. If omitted, the audio
+monitor falls back to `video_main_url`. Replace the examples with the exact RTSP URLs
+that VLC successfully opens. Thingino URLs vary by build/configuration. RTSP inputs use
+TCP and increased stream-probe limits. Reconnection is handled by the supervisor when
+FFmpeg exits; a completely stalled process that never exits may require additional
+watchdog handling. Credentials containing reserved URL characters must be URL-encoded
+(for example `@` as `%40`, `#` as `%23`, and `:` as `%3A`).
+
+There is no separate screenshot URL: alert screenshots are captured as a single JPEG
+frame from `video_main_url` by FFmpeg.
 
 The audio detector opens a **second connection** to each camera when enabled. Since the
 camera streams have been fragile, set `cameras[].live_audio_analysis` to `false` at first.
@@ -84,6 +93,14 @@ review before adding the marker.
 
 The recorder uses FFmpeg's segment muxer and `-c copy`; it does not decode/re-encode video.
 Segment size depends on the camera bitrate and `segment_seconds`.
+
+When a requested recording's FFmpeg process exits (for example because a camera is rebooting,
+being updated, temporarily unreachable, or rejecting its credentials), the supervisor retries
+indefinitely with a backoff of 5–60 seconds. The live audio monitor also reconnects after its
+input ends. This recovers from temporary outages; it cannot make a changed RTSP password
+work automatically: update the configured URL/password after a firmware update if credentials
+have changed. A currently running process is not guaranteed to detect every possible silent
+freeze, so monitor the MQTT state and logs during initial testing.
 
 ## Live audio spikes
 
@@ -157,3 +174,69 @@ In another shell, publish commands. Run the offline analyzer manually:
 - The analyzer will not delete source sessions unless cleanup is enabled and the session
   was successfully notified (unless `delete_source_if_no_highlight` is explicitly enabled).
 - Never place a bot token in a public repository or share `config.json` without redacting it.
+
+
+## Audio-Alarm-Screenshots
+
+Für jede Kamera werden zwei Videostreams konfiguriert:
+
+```json
+{
+  "id": "couch",
+  "video_main_url": "rtsp://USER:PASS@CAMERA-IP/ch0",
+  "video_sub_url": "rtsp://USER:PASS@CAMERA-IP/ch1",
+  "enabled": true,
+  "live_audio_analysis": true
+}
+```
+
+`video_main_url` ist der Hauptstream (1080p) für Aufnahmen und hochauflösende
+Telegram-Screenshots. `video_sub_url` ist der kleinere Nebenstream (z. B. 768×432)
+für die Live-Audioanalyse. Falls er fehlt, verwendet die Audioanalyse den Hauptstream.
+Ein separates `screenshot_url` ist nicht mehr erforderlich: Das Programm extrahiert
+bei einem Alarm ein Einzelbild direkt aus `video_main_url` und sendet es als Telegram-Foto.
+Der Abruf-Timeout wird über `runtime.screenshot_timeout_seconds` (Standard: 10 Sekunden)
+gesteuert.
+
+## MQTT-Fehlerstatus beim Recording
+
+Der Retained-State auf `cameras/<camera-id>/rec/state` enthält weiterhin
+`state` und `message`. Zusätzlich enthält er nun `error`: Bei `state: "error"`
+steht dort dieselbe Fehlerbeschreibung, andernfalls ist der Wert `null`.
+
+Beispiel:
+
+```json
+{
+  "camera": "couch",
+  "state": "error",
+  "message": "FFmpeg exited unexpectedly (exit code 1). FFmpeg: ...",
+  "error": "FFmpeg exited unexpectedly (exit code 1). FFmpeg: ...",
+  "timestamp": "2026-11-07T19:00:00+00:00"
+}
+```
+
+Fehler werden unter anderem gemeldet, wenn das Aufnahmeverzeichnis nicht angelegt
+werden kann, FFmpeg nicht gestartet werden kann, FFmpeg bereits während des
+Starts beendet wird oder ein laufender FFmpeg-Prozess unerwartet abstürzt.
+Die letzten FFmpeg-Meldungen werden außerdem in `ffmpeg.log` im jeweiligen
+Session-Verzeichnis gespeichert und bei Prozessfehlern nach Möglichkeit in den
+MQTT-Fehlertext übernommen. Ein FFmpeg-Prozess, der zwar weiterläuft, aber keine
+Daten mehr liefert, kann damit noch nicht in jedem Fall als Fehler erkannt werden.
+
+
+## RTSP troubleshooting
+
+Test RTSP outside the application first, using the same URL and credentials:
+
+```sh
+ffprobe -rtsp_transport tcp -analyzeduration 10M -probesize 20M \
+  -read_intervals %+10 -v warning -show_streams \
+  "rtsp://USER:PASS@CAMERA-IP/ch0"
+```
+
+A live `ffprobe` normally keeps reading until interrupted; `-read_intervals %+10`
+collects only a short sample. For a recording test, add the same input options before
+`-i`, then use `-t 30 -c copy` and write to a local test directory. A zero-byte output
+usually means FFmpeg did not receive/parse usable packets before it was stopped or failed;
+inspect the FFmpeg stderr log rather than relying on VLC's codec display alone.
