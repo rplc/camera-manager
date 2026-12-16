@@ -4,29 +4,29 @@
     "port": 1883,
     "username": "",
     "password": "",
-    "client_id": "pi-camera-monitor",
+    "client_id": "camera-manager",
     "keepalive_seconds": 30,
     "topic_prefix": "cameras"
   },
   "cameras": [
     {
       "id": "couch",
-      "video_main_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch0",
-      "video_sub_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch1",
+      "video_main_url": "rtsp://USERNAME:PASSWORD@192.168.5.X:554/ch0",
+      "video_sub_url": "rtsp://USERNAME:PASSWORD@192.168.5.X:554/ch1",
       "enabled": true,
       "live_audio_analysis": true
     },
     {
       "id": "kitchen",
-      "video_main_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch0",
-      "video_sub_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch1",
+      "video_main_url": "rtsp://USERNAME:PASSWORD@192.168.5.X:554/ch0",
+      "video_sub_url": "rtsp://USERNAME:PASSWORD@192.168.5.X:554/ch1",
       "enabled": true,
       "live_audio_analysis": true
     },
     {
       "id": "corridor",
-      "video_main_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch0",
-      "video_sub_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch1",
+      "video_main_url": "rtsp://USERNAME:PASSWORD@192.168.5.X:554/ch0",
+      "video_sub_url": "rtsp://USERNAME:PASSWORD@192.168.5.X:554/ch1",
       "enabled": true,
       "live_audio_analysis": true
     }
@@ -36,7 +36,14 @@
     "highlights_dir": "/mnt/omv/cameras/highlights",
     "database_path": "/var/lib/pi-camera-monitor/state.sqlite3",
     "segment_seconds": 300,
-    "recording_container": "mp4"
+    "recording_container": "mp4",
+    "ring_buffer_dir": "/dev/shm/camera-ring",
+    "ring_segment_seconds": 15,
+    "ring_list_size": 48,
+    "ring_delete_threshold": 4,
+    "keep_pre_seconds": 300,
+    "keep_post_seconds": 300,
+    "keep_staging_dir": "/mnt/omv/cameras/recordings/.keep-staging"
   },
   "audio": {
     "enabled": true,
@@ -84,6 +91,7 @@
     "analyzeduration": 10000000,
     "probesize": 20000000,
     "reconnect_initial_seconds": 5,
-    "reconnect_max_seconds": 60
+    "reconnect_max_seconds": 60,
+    "keep_finalize_timeout_seconds": 180
   }
 }

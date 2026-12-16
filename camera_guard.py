@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import signal
+import shutil
 import subprocess
 import threading
 import time
@@ -37,6 +38,7 @@ def ffmpeg_input_options(url, runtime_cfg):
     options = []
     if url.lower().startswith("rtsp://"):
         options += [
+            "-fflags", "+genpts",
             "-rtsp_transport", runtime_cfg.get("rtsp_transport", "tcp"),
             "-analyzeduration", str(int(runtime_cfg.get("analyzeduration", 10000000))),
             "-probesize", str(int(runtime_cfg.get("probesize", 20000000))),
@@ -296,8 +298,8 @@ class CameraRecorder:
                 self.cfg["runtime"].get("ffmpeg_path", "/usr/bin/ffmpeg"),
                 "-nostdin", "-hide_banner", "-loglevel",
                 self.cfg["runtime"].get("ffmpeg_log_level", "warning"),
-                *ffmpeg_input_options(self.camera["video_main_url"], self.cfg["runtime"]),
-                "-i", self.camera["video_main_url"],
+                *ffmpeg_input_options(self.camera.get("video_sub_url") or self.camera["video_main_url"], self.cfg["runtime"]),
+                "-i", self.camera.get("video_sub_url") or self.camera["video_main_url"],
                 "-map", "0:v:0", "-map", "0:a:0?",
                 "-c", "copy", "-f", "segment",
                 "-segment_time", str(int(storage.get("segment_seconds", 300))),
@@ -378,6 +380,228 @@ class CameraRecorder:
             self._publish_state(client, "recording" if running else "stopped")
 
 
+
+class RingBuffer:
+    """Always-on main-stream HLS ring buffer plus per-camera KEEP capture."""
+    def __init__(self, camera, cfg):
+        self.camera = camera
+        self.cfg = cfg
+        self.runtime = cfg["runtime"]
+        self.storage = cfg["storage"]
+        self.camera_id = camera["id"]
+        self.directory = Path(self.storage.get("ring_buffer_dir", "/dev/shm/camera-ring")) / self.camera_id
+        self.playlist = self.directory / "index.m3u8"
+        self.proc = None
+        self.log_handle = None
+        self.lock = threading.RLock()
+        self.keep_lock = threading.RLock()
+        self.keep_active = False
+        self.keep_start = None
+        self.keep_until = None
+        self.keep_cancel = threading.Event()
+        self.keep_thread = None
+
+    def start(self):
+        with self.lock:
+            if self.proc is not None and self.proc.poll() is None:
+                return
+            self.directory.mkdir(parents=True, exist_ok=True)
+            # This directory is disposable RAM cache. Remove stale playlist/segments
+            # from a previous manager run before starting a fresh HLS playlist.
+            for item in self.directory.iterdir():
+                if item.is_file():
+                    try:
+                        item.unlink()
+                    except OSError:
+                        logging.warning("[%s] could not remove stale ring file %s", self.camera_id, item)
+            segment_seconds = max(2, int(self.storage.get("ring_segment_seconds", 15)))
+            list_size = max(10, int(self.storage.get("ring_list_size", 48)))
+            delete_threshold = max(2, int(self.storage.get("ring_delete_threshold", 4)))
+            url = self.camera["video_main_url"]
+            ffmpeg = self.runtime.get("ffmpeg_path", "/usr/bin/ffmpeg")
+            command = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel",
+                       self.runtime.get("ffmpeg_log_level", "warning")]
+            command += ffmpeg_input_options(url, self.runtime)
+            command += ["-i", url, "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+                        "-f", "hls", "-hls_time", str(segment_seconds),
+                        "-hls_list_size", str(list_size),
+                        "-hls_delete_threshold", str(delete_threshold),
+                        "-hls_flags", "delete_segments+append_list+omit_endlist+program_date_time+independent_segments",
+                        "-hls_segment_filename", str(self.directory / "segment_%09d.ts"),
+                        str(self.playlist)]
+            log_path = self.directory / "ffmpeg.log"
+            self.log_handle = open(log_path, "a", encoding="utf-8")
+            logging.info("[%s] starting permanent main-stream ring buffer", self.camera_id)
+            try:
+                self.proc = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                                             stdout=subprocess.DEVNULL, stderr=self.log_handle)
+            except Exception:
+                self.log_handle.close()
+                self.log_handle = None
+                raise
+
+    def stop(self):
+        self.keep_cancel.set()
+        with self.lock:
+            proc = self.proc
+            self.proc = None
+            if proc and proc.poll() is None:
+                proc.send_signal(signal.SIGINT)
+                try:
+                    proc.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=3)
+            if self.log_handle:
+                try:
+                    self.log_handle.close()
+                except Exception:
+                    pass
+                self.log_handle = None
+        if self.keep_thread and self.keep_thread.is_alive():
+            self.keep_thread.join(timeout=5)
+
+    def publish_keep_state(self, client, state, message=""):
+        topic = f"{self.cfg['mqtt'].get('topic_prefix', 'cameras')}/{self.camera_id}/keep/state"
+        payload = json.dumps({"camera": self.camera_id, "state": state,
+                              "message": message, "timestamp": utc_now()}, ensure_ascii=False)
+        try:
+            client.publish(topic, payload, qos=1, retain=True)
+        except Exception:
+            logging.exception("[%s] failed to publish KEEP state", self.camera_id)
+
+    def request_keep(self, client):
+        now = datetime.now(timezone.utc)
+        pre = max(0, int(self.storage.get("keep_pre_seconds", 300)))
+        post = max(1, int(self.storage.get("keep_post_seconds", 300)))
+        with self.keep_lock:
+            if self.keep_active:
+                self.keep_until = max(self.keep_until, now.timestamp() + post)
+                self.publish_keep_state(client, "extending", "Existing KEEP capture extended")
+                logging.info("[%s] KEEP requested during active capture; extending window", self.camera_id)
+                return
+            self.keep_active = True
+            self.keep_start = now.timestamp() - pre
+            self.keep_until = now.timestamp() + post
+            self.keep_cancel.clear()
+            self.keep_thread = threading.Thread(target=self._keep_worker, args=(client, now),
+                                                daemon=True, name=f"keep-{self.camera_id}")
+            self.keep_thread.start()
+        self.publish_keep_state(client, "capturing", f"Saving {pre}s before and {post}s after trigger")
+        logging.info("[%s] KEEP requested; capturing pre/post-roll", self.camera_id)
+
+    def _playlist_entries(self):
+        try:
+            lines = self.playlist.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return []
+        entries = []
+        program_time = None
+        duration = None
+        for line in lines:
+            if line.startswith("#EXT-X-PROGRAM-DATE-TIME:"):
+                value = line.split(":", 1)[1].strip()
+                try:
+                    program_time = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    program_time = None
+            elif line.startswith("#EXTINF:"):
+                try:
+                    duration = float(line.split(":", 1)[1].split(",", 1)[0])
+                except ValueError:
+                    duration = None
+            elif line and not line.startswith("#") and duration is not None:
+                name = Path(line.strip()).name
+                if program_time is not None and name:
+                    entries.append((program_time, duration, self.directory / name))
+                    program_time += duration
+                duration = None
+        return entries
+
+    def _keep_worker(self, client, trigger):
+        pre = max(0, int(self.storage.get("keep_pre_seconds", 300)))
+        initial_post = max(1, int(self.storage.get("keep_post_seconds", 300)))
+        start_ts = trigger.timestamp() - pre
+        job_stamp = trigger.strftime("%Y%m%d_%H%M%S")
+        staging_root = Path(self.storage.get("keep_staging_dir", str(Path(self.storage["recordings_dir"]) / ".keep-staging")))
+        staging = staging_root / f"{self.camera_id}_{job_stamp}"
+        copied = {}
+        hard_timeout = max(120, int(self.runtime.get("reconnect_max_seconds", 60)) * 2)
+        try:
+            staging.mkdir(parents=True, exist_ok=False)
+            last_target_end = trigger.timestamp() + initial_post
+            while not self.keep_cancel.is_set():
+                with self.keep_lock:
+                    target_end = self.keep_until if self.keep_until is not None else last_target_end
+                last_target_end = target_end
+                entries = self._playlist_entries()
+                max_end = 0.0
+                for seg_start, seg_duration, source in entries:
+                    seg_end = seg_start + seg_duration
+                    max_end = max(max_end, seg_end)
+                    if seg_end <= start_ts or seg_start >= target_end or source.name in copied:
+                        continue
+                    if not source.exists():
+                        continue
+                    destination = staging / f"{len(copied):05d}_{source.name}"
+                    try:
+                        shutil.copy2(source, destination)
+                        copied[source.name] = (seg_start, seg_duration, destination)
+                    except FileNotFoundError:
+                        # HLS may have retired a segment between playlist read and copy.
+                        continue
+                now_ts = time.time()
+                if now_ts >= target_end and max_end >= target_end:
+                    break
+                if now_ts >= target_end + hard_timeout:
+                    logging.warning("[%s] KEEP post-roll timed out; finalizing available segments", self.camera_id)
+                    break
+                self.keep_cancel.wait(0.75)
+
+            if self.keep_cancel.is_set():
+                self.publish_keep_state(client, "cancelled", "KEEP capture cancelled during shutdown")
+                shutil.rmtree(staging, ignore_errors=True)
+                return
+            ordered = sorted(copied.values(), key=lambda item: item[0])
+            if not ordered:
+                raise RuntimeError("No completed HLS segments were available for KEEP capture")
+            concat_file = staging / "concat.txt"
+            with concat_file.open("w", encoding="utf-8") as handle:
+                for _, _, path in ordered:
+                    escaped = str(path.resolve()).replace("'", "'\\''")
+                    handle.write(f"file '{escaped}'\n")
+            output_dir = Path(self.storage["highlights_dir"]) / self.camera_id
+            output_dir.mkdir(parents=True, exist_ok=True)
+            output = output_dir / f"keep_{self.camera_id}_{job_stamp}.mp4"
+            command = [self.runtime.get("ffmpeg_path", "/usr/bin/ffmpeg"),
+                       "-nostdin", "-hide_banner", "-loglevel", "warning",
+                       "-f", "concat", "-safe", "0", "-i", str(concat_file),
+                       "-map", "0", "-c", "copy", "-movflags", "+faststart", str(output)]
+            result = subprocess.run(command, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                    timeout=float(self.runtime.get("keep_finalize_timeout_seconds", 180)))
+            if result.returncode != 0:
+                detail = result.stderr.decode("utf-8", errors="replace")[-1000:]
+                raise RuntimeError(f"FFmpeg could not finalize KEEP clip: {detail}")
+            actual_seconds = sum(duration for _, duration, _ in ordered)
+            actual_pre = max(0, trigger.timestamp() - ordered[0][0])
+            self.publish_keep_state(client, "saved", f"{output}; {len(ordered)} segments, ~{actual_seconds:.0f}s total, ~{actual_pre:.0f}s pre-roll")
+            logging.info("[%s] KEEP clip saved: %s (%s segments)", self.camera_id, output, len(ordered))
+            shutil.rmtree(staging, ignore_errors=True)
+        except Exception as exc:
+            logging.exception("[%s] KEEP capture failed", self.camera_id)
+            self.publish_keep_state(client, "error", str(exc))
+        finally:
+            with self.keep_lock:
+                self.keep_active = False
+                self.keep_start = None
+                self.keep_until = None
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="config.json")
@@ -393,6 +617,7 @@ def main():
 
     telegram = Telegram(cfg.get("telegram", {}))
     cameras = {c["id"]: CameraRecorder(c, cfg, telegram) for c in cfg["cameras"] if c.get("enabled", True)}
+    ring_buffers = {c["id"]: RingBuffer(c, cfg) for c in cfg["cameras"] if c.get("enabled", True)}
     if not cameras:
         raise SystemExit("No enabled cameras configured")
 
@@ -410,26 +635,31 @@ def main():
         logging.info("MQTT connected: %s", reason_code)
         for camera_id in cameras:
             command_topic = f"{prefix}/{camera_id}/rec/cmd"
+            keep_topic = f"{prefix}/{camera_id}/keep/cmd"
             client_obj.subscribe(command_topic, qos=1)
+            client_obj.subscribe(keep_topic, qos=1)
             cameras[camera_id]._publish_state(client_obj, "online", "MQTT connected")
-            logging.info("Subscribed to %s", command_topic)
+            ring_buffers[camera_id].publish_keep_state(client_obj, "online", "Ring buffer service available")
+            logging.info("Subscribed to %s and %s", command_topic, keep_topic)
 
     def on_message(client_obj, userdata, message):
-        camera_id = message.topic.split("/")
-        if len(camera_id) < 4:
+        topic_parts = message.topic.split("/")
+        if len(topic_parts) < 4:
             return
-        camera_id = camera_id[1]
+        camera_id = topic_parts[1]
         if camera_id not in cameras:
             logging.warning("Command for unknown/disabled camera topic %s", message.topic)
             return
         command = message.payload.decode("utf-8", errors="replace").strip().upper()
         logging.info("MQTT command %s payload=%s", message.topic, command)
         try:
-            if command == "START":
+            if topic_parts[2] == "keep" and command in ("KEEP", "SAVE"):
+                ring_buffers[camera_id].request_keep(client_obj)
+            elif topic_parts[2] == "rec" and command == "START":
                 cameras[camera_id].start(client_obj)
-            elif command == "STOP":
+            elif topic_parts[2] == "rec" and command == "STOP":
                 cameras[camera_id].stop(client_obj)
-            elif command == "STATUS":
+            elif topic_parts[2] == "rec" and command == "STATUS":
                 cameras[camera_id].status(client_obj)
             else:
                 cameras[camera_id]._publish_state(client_obj, "ignored", f"Unknown command: {command[:80]}")
@@ -448,6 +678,8 @@ def main():
         logging.info("Shutting down")
         for recorder in cameras.values():
             recorder.stop(client, reason="Service shutdown")
+        for ring in ring_buffers.values():
+            ring.stop()
         try:
             client.disconnect()
         except Exception:
@@ -455,12 +687,59 @@ def main():
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)
 
-    logging.info("Starting Pi Camera Monitor for %s", ", ".join(cameras))
+    logging.info("Starting Camera Manager for %s", ", ".join(cameras))
+    ring_retry_at = {camera_id: 0.0 for camera_id in ring_buffers}
+    ring_retry_count = {camera_id: 0 for camera_id in ring_buffers}
     client.connect(mcfg["host"], int(mcfg.get("port", 1883)), int(mcfg.get("keepalive_seconds", 30)))
+    for ring in ring_buffers.values():
+        try:
+            ring.start()
+        except Exception:
+            logging.exception("[%s] could not start main-stream ring buffer", ring.camera_id)
     client.loop_start()
     retry_at = {camera_id: 0.0 for camera_id in cameras}
     try:
         while not stop_all.wait(1):
+            # Keep each main-stream ring buffer alive permanently, independent of dog-home-alone state.
+            for camera_id, ring in ring_buffers.items():
+                if ring.proc is not None and ring.proc.poll() is not None:
+                    exit_code = ring.proc.returncode
+                    logging.error("[%s] ring buffer FFmpeg exited (code %s)", camera_id, exit_code)
+                    ring_log_tail = ""
+                    try:
+                        ring_log_tail = (ring.directory / "ffmpeg.log").read_text(
+                            encoding="utf-8", errors="replace")[-1000:]
+                    except Exception:
+                        pass
+                    ring.publish_keep_state(client, "error", f"Ring buffer FFmpeg exited (code {exit_code}): {ring_log_tail[-700:]}")
+                    if ring.log_handle:
+                        try:
+                            ring.log_handle.close()
+                        except Exception:
+                            pass
+                        ring.log_handle = None
+                    ring.proc = None
+                    ring_retry_count[camera_id] += 1
+                    initial = max(1, int(cfg["runtime"].get("reconnect_initial_seconds", 5)))
+                    maximum = max(initial, int(cfg["runtime"].get("reconnect_max_seconds", 60)))
+                    delay = min(maximum, initial * (2 ** min(ring_retry_count[camera_id] - 1, 10)))
+                    ring_retry_at[camera_id] = time.monotonic() + delay
+                    logging.warning("[%s] ring buffer reconnect scheduled in %ss", camera_id, delay)
+                if ring.proc is None and time.monotonic() >= ring_retry_at[camera_id]:
+                    try:
+                        ring.start()
+                        if ring.proc is not None and ring.proc.poll() is None:
+                            ring_retry_count[camera_id] = 0
+                            ring_retry_at[camera_id] = float("inf")
+                            ring.publish_keep_state(client, "buffering", "Main-stream ring buffer running")
+                    except Exception as exc:
+                        logging.exception("[%s] ring buffer restart failed", camera_id)
+                        ring_retry_count[camera_id] += 1
+                        initial = max(1, int(cfg["runtime"].get("reconnect_initial_seconds", 5)))
+                        maximum = max(initial, int(cfg["runtime"].get("reconnect_max_seconds", 60)))
+                        delay = min(maximum, initial * (2 ** min(ring_retry_count[camera_id] - 1, 10)))
+                        ring_retry_at[camera_id] = time.monotonic() + delay
+                        ring.publish_keep_state(client, "error", f"Could not restart ring buffer: {exc}; retry in {delay}s")
             # Supervise each requested recording. RTSP cameras can be unavailable while
             # booting, updating, or temporarily rejecting credentials; retry indefinitely.
             for camera_id, recorder in cameras.items():

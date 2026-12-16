@@ -1,13 +1,13 @@
-# Pi Camera Monitor (initial prototype)
+# Camera Manager (RTSP ring buffer prototype)
 
-Python 3 prototype to record up to three Thingino camera streams on a Raspberry Pi 3 B+,
+Python 3 prototype to manage up to three Thingino RTSP camera streams on a Debian/Linux host,
 controlled via MQTT. It deliberately does **not** call Thingino recording commands or
 change camera configuration.
 
 ## Components
 
-- `camera_guard.py`: MQTT control API, FFmpeg stream-copy recording, optional live audio
-  spike monitoring.
+- `camera_guard.py`: permanent main-stream HLS ring buffers, MQTT KEEP capture,
+  substream recording, and optional live audio spike monitoring.
 - `analyze_highlights.py`: offline motion analysis, event clip assembly, Telegram link
   notification, SQLite job state and optional retention cleanup.
 - `config.example.json`: all stream URLs, storage locations, MQTT, Telegram, thresholds
@@ -19,41 +19,42 @@ with one camera and a local test directory before enabling all cameras or automa
 ## Important: stream URL and audio
 
 Each camera has two stream URLs: `video_main_url` is the main stream (normally Thingino
-`ch0`, 1920×1080) used for recording and high-resolution alert screenshots.
-`video_sub_url` is the lower-resolution substream (normally `ch1`), used for the live
-audio monitor to avoid opening another full-resolution stream. If omitted, the audio
-monitor falls back to `video_main_url`. Replace the examples with the exact RTSP URLs
-that VLC successfully opens. Thingino URLs vary by build/configuration. RTSP inputs use
-TCP and increased stream-probe limits. Reconnection is handled by the supervisor when
-FFmpeg exits; a completely stalled process that never exits may require additional
+`ch0`, 1920×1080). It is used by the always-on RAM ring buffer and for high-resolution
+alert screenshots. `video_sub_url` is the lower-resolution substream (normally `ch1`,
+for example 768×432). It is used for the normal recording while the dogs are home alone
+and for live audio spike analysis. If omitted, those functions fall back to
+`video_main_url`. Replace the examples with the exact RTSP URLs that VLC successfully
+opens. RTSP inputs use TCP and increased stream-probe limits. The supervisor retries
+when FFmpeg exits; a completely stalled process that never exits may require additional
 watchdog handling. Credentials containing reserved URL characters must be URL-encoded
 (for example `@` as `%40`, `#` as `%23`, and `:` as `%3A`).
 
 There is no separate screenshot URL: alert screenshots are captured as a single JPEG
-frame from `video_main_url` by FFmpeg.
+frame from `video_main_url` by FFmpeg. This deliberately keeps screenshots at 1080p;
+the occasional extra main-stream connection for a screenshot is acceptable.
 
 The audio detector opens a **second connection** to each camera when enabled. Since the
 camera streams have been fragile, set `cameras[].live_audio_analysis` to `false` at first.
 Verify recording stability before testing live audio. Set `audio.enabled` to `true` only
 when ready.
 
-## Install on Raspberry Pi OS
+## Install on Debian
 
 Install system packages first:
 
 ```sh
 sudo apt update
 sudo apt install -y ffmpeg python3-venv python3-pip python3-opencv python3-numpy
-sudo mkdir -p /opt/pi-camera-monitor /var/lib/pi-camera-monitor
-sudo chown -R "$USER":"$USER" /opt/pi-camera-monitor /var/lib/pi-camera-monitor
+sudo mkdir -p /opt/camera-manager /var/lib/pi-camera-monitor
+sudo chown -R "$USER":"$USER" /opt/camera-manager /var/lib/pi-camera-monitor
 ```
 
-Copy these files into `/opt/pi-camera-monitor`. On Debian/Raspberry Pi OS, prefer the
+Copy these files into `/opt/camera-manager`. On Debian, prefer the
 distribution packages for OpenCV and NumPy. Install MQTT library in a venv that can see
 system packages:
 
 ```sh
-cd /opt/pi-camera-monitor
+cd /opt/camera-manager
 python3 -m venv --system-site-packages .venv
 .venv/bin/pip install 'paho-mqtt>=1.6,<3'
 cp config.example.json config.json
@@ -68,46 +69,102 @@ Check that the service user can create files there.
 
 For camera ID `couch`:
 
-- Command: `cameras/couch/rec/cmd`
-- State: `cameras/couch/rec/state`
+- Normal recording command: `cameras/couch/rec/cmd`
+- Normal recording state: `cameras/couch/rec/state`
+- KEEP command: `cameras/couch/keep/cmd`
+- KEEP state: `cameras/couch/keep/state`
 
-Payloads accepted by `camera_guard.py` (case-insensitive): `START`, `STOP`, `STATUS`.
-`START` starts a stream-copy FFmpeg segment recording. `STOP` terminates FFmpeg gracefully
-and waits for the current MP4 segment to be finalized. `STATUS` republishes current state.
-The state payload is JSON and includes the camera ID, state, timestamp, and message.
+Payloads for `rec/cmd` (case-insensitive): `START`, `STOP`, `STATUS`. These control the
+substream recording used while the dogs are home alone. `START` starts a stream-copy
+FFmpeg segment recording; `STOP` finalizes the current MP4 segment; `STATUS` republishes
+the current state.
 
-This MQTT API is handled by the Pi, not by Thingino. It does not depend on the camera's
-MQTT dispatcher. Avoid reusing the same command topic for the old Thingino subscriber if
-you later enable that subscriber; only one component should own a topic's behavior.
+Publish `KEEP` (or `SAVE`) to `keep/cmd` to preserve the preceding and following time
+window from the main-stream ring buffer. The default is 300 seconds before and 300 seconds
+after the button press. A second KEEP press during an active capture extends the existing
+capture rather than creating a duplicate overlapping clip. The result is written to
+`storage.highlights_dir/<camera-id>/keep_<camera>_<timestamp>.mp4`.
 
-## Recording
+This MQTT API is handled by the manager, not by Thingino. Avoid reusing the same command
+topic for the old Thingino subscriber if you later enable that subscriber; only one
+component should own a topic's behavior.
 
-Recordings are written under:
+## Main-stream ring buffer and KEEP
+
+A separate FFmpeg process per camera continuously reads `video_main_url` and writes short
+MPEG-TS HLS segments into `storage.ring_buffer_dir` (default `/dev/shm/camera-ring`). On
+Linux, `/dev/shm` is a tmpfs, so the rolling buffer is held in RAM and does not cause
+continuous NAS disk writes. The default is 15-second segments, 48 playlist entries
+(about 12 minutes), plus a small HLS deletion reserve. This gives room for the default
+five-minute pre-roll and five-minute post-roll.
+
+When KEEP is pressed, completed segments overlapping the requested time window are
+copied to `storage.keep_staging_dir` on persistent storage so HLS can safely recycle its
+RAM segments. After the post-roll is complete, FFmpeg concatenates/remuxes those segments
+into one MP4 without re-encoding. A camera outage can shorten the captured window; the
+KEEP state topic reports success or an error. If the manager is stopped during a KEEP
+capture, that capture is cancelled.
+
+The ring buffer is started automatically for every enabled camera and supervised
+independently of the dogs-home-alone recording state. It reconnects when its FFmpeg
+process exits. The RAM directory is disposable: a manager restart clears old ring files
+and starts filling a fresh buffer. Allow at least five minutes after startup before
+expecting a full pre-roll.
+
+Default configuration values:
+
+- `ring_buffer_dir`: `/dev/shm/camera-ring`
+- `ring_segment_seconds`: `15`
+- `ring_list_size`: `48`
+- `ring_delete_threshold`: `4`
+- `keep_pre_seconds`: `300`
+- `keep_post_seconds`: `300`
+
+For a hard 3 GB limit, mount a dedicated tmpfs at the configured directory. Add this
+line to `/etc/fstab` (create the mountpoint first):
+
+```sh
+sudo mkdir -p /dev/shm/camera-ring
+# Add to /etc/fstab:
+# tmpfs /dev/shm/camera-ring tmpfs rw,nosuid,nodev,noatime,size=3G,mode=1777 0 0
+sudo mount /dev/shm/camera-ring
+ df -h /dev/shm/camera-ring
+```
+
+At 8 Mbit/s per camera, three cameras and roughly 13 minutes of HLS retention require
+about 2.34 GB of RAM in the worst-case estimate. Actual use follows the real camera
+bitrates and segment durations. The dedicated 3 GB tmpfs provides a hard upper bound;
+check its free space before enabling all cameras. The 16 GB Lenovo host has ample RAM
+headroom under the current estimate.
+
+## Normal recording
+
+Normal recordings are written under:
 
 `recordings_dir/<camera-id>/<session-id>/segment_000000.mp4`
 
-The session directory gets a `SESSION_STOPPED` marker after a clean stop. The offline analyzer
-only processes sessions with that marker, so it won't analyze a segment that is still being
-written. If the Pi loses power, an unfinished session may lack this marker and needs manual
-review before adding the marker.
+They use `video_sub_url` (unless it is absent) and run only when ioBroker sends START,
+for example when the calendar state `dogs home alone` becomes active. STOP terminates
+FFmpeg gracefully and finalizes the current MP4 segment. The offline analyzer only
+processes sessions with a `SESSION_STOPPED` marker.
 
-The recorder uses FFmpeg's segment muxer and `-c copy`; it does not decode/re-encode video.
-Segment size depends on the camera bitrate and `segment_seconds`.
+The recorder and the main-stream ring buffer use FFmpeg `-c copy`; neither re-encodes
+video. Segment sizes depend on the stream bitrate and configured segment duration.
 
-When a requested recording's FFmpeg process exits (for example because a camera is rebooting,
-being updated, temporarily unreachable, or rejecting its credentials), the supervisor retries
-indefinitely with a backoff of 5–60 seconds. The live audio monitor also reconnects after its
-input ends. This recovers from temporary outages; it cannot make a changed RTSP password
-work automatically: update the configured URL/password after a firmware update if credentials
-have changed. A currently running process is not guaranteed to detect every possible silent
-freeze, so monitor the MQTT state and logs during initial testing.
+When a requested recording or ring-buffer FFmpeg process exits (for example because a
+camera is rebooting, being updated, temporarily unreachable, or rejecting its credentials),
+the supervisor retries indefinitely with a backoff of 5–60 seconds. The live audio monitor
+also reconnects after its input ends. This recovers from temporary outages; it cannot make
+a changed RTSP password work automatically. Update the configured URL/password if a
+firmware update changes credentials. A process that remains alive but silently stops
+producing data may not always be detected; monitor MQTT state and logs during testing.
 
 ## Live audio spikes
 
 The live audio monitor is an optional separate FFmpeg connection. It samples mono PCM at
 8 kHz and compares one-second RMS loudness against an adaptive baseline. It is **not a bark
 classifier**: music, sudden TV sounds, impacts and barking can all trigger it. Tune
-`minimum_rms` (minimum dbm for alarm), `spike_multiplier` (loudness must reach x time
+`minimum_rms` (minimum RMS level for an alarm), `spike_multiplier` (loudness must reach x time
 background loudness) and `cooldown_seconds` (time between the same camera sends a
 notification) with real samples.
 
@@ -122,17 +179,17 @@ A detected spike sends a Telegram text message if Telegram is configured.
 
 The analyzer uses OpenCV MOG2 on low-resolution grayscale frames decoded by FFmpeg at a
 low frame rate. This is conventional computer vision, not AI/ML. The default is 1 fps at
-320 px width to keep the Pi 3 B+ load modest. The analyzer runs sequentially, one file at
+320 px width to keep CPU load modest. The analyzer runs sequentially, one file at
 a time, and should be scheduled overnight (cron/systemd timer) rather than run alongside
 recording until performance has been measured.
 
 Each motion event becomes a short clip cut with FFmpeg stream copy. This avoids expensive
-re-encoding on the Pi, but clip boundaries may be approximate because cuts snap to nearby
+re-encoding on the host, but clip boundaries may be approximate because cuts snap to nearby
 keyframes. Clips from one camera/session are concatenated into one highlight MP4.
 
 ## NAS link in Telegram
 
-`storage.highlights_dir` is a **filesystem path mounted on the Pi**. Telegram cannot turn a
+`storage.highlights_dir` is a **filesystem path mounted on the host**. Telegram cannot turn a
 filesystem path into a remotely clickable link. Set `telegram.link_base_url` to a browser-
 reachable URL that maps to the highlights directory (for example a private OMV web/share
 URL accessible over your WireGuard network), or leave it blank while testing. If blank, the
@@ -145,11 +202,10 @@ or VPN-reachable endpoint.
 
 1. Use one camera, `enabled: true`; disable the other two.
 2. Set `live_audio_analysis: false`, `audio.enabled: false`, and `cleanup.enabled: false`.
-3. Test MQTT from a client:
-   `mosquitto_pub -h 192.168.5.212 -t cameras/couch/rec/cmd -m STATUS`
-4. Start the service in a terminal and observe logs.
-5. Send `START`, record 1–2 minutes, then send `STOP`.
-6. Confirm the MP4 plays and audio is present.
+3. Start the service in a terminal and verify that the main-stream ring buffer starts.
+4. Wait at least five minutes, then publish `KEEP` to `cameras/couch/keep/cmd`.
+5. Wait another five minutes; verify the resulting MP4 in `highlights_dir`.
+6. Test normal recording separately by sending `START` and `STOP` to `cameras/couch/rec/cmd`; verify it uses the substream.
 7. Only then enable the other cameras.
 8. Test live audio separately.
 9. Run the analyzer manually against the same config.
@@ -183,16 +239,17 @@ Für jede Kamera werden zwei Videostreams konfiguriert:
 ```json
 {
   "id": "couch",
-  "video_main_url": "rtsp://USER:PASS@CAMERA-IP/ch0",
-  "video_sub_url": "rtsp://USER:PASS@CAMERA-IP/ch1",
+  "video_main_url": "rtsp://USER:PASS@CAMERA-IP:554/ch0",
+  "video_sub_url": "rtsp://USER:PASS@CAMERA-IP:554/ch1",
   "enabled": true,
   "live_audio_analysis": true
 }
 ```
 
-`video_main_url` ist der Hauptstream (1080p) für Aufnahmen und hochauflösende
-Telegram-Screenshots. `video_sub_url` ist der kleinere Nebenstream (z. B. 768×432)
-für die Live-Audioanalyse. Falls er fehlt, verwendet die Audioanalyse den Hauptstream.
+`video_main_url` ist der Hauptstream (1080p) für den permanenten RAM-Ringbuffer und
+hochaufgelöste Telegram-Screenshots. `video_sub_url` ist der kleinere Nebenstream
+(z. B. 768×432) für die normale Aufnahme während `dogs home alone` und die
+Live-Audioanalyse. Falls er fehlt, verwenden diese Funktionen den Hauptstream.
 Ein separates `screenshot_url` ist nicht mehr erforderlich: Das Programm extrahiert
 bei einem Alarm ein Einzelbild direkt aus `video_main_url` und sendet es als Telegram-Foto.
 Der Abruf-Timeout wird über `runtime.screenshot_timeout_seconds` (Standard: 10 Sekunden)
@@ -232,7 +289,7 @@ Test RTSP outside the application first, using the same URL and credentials:
 ```sh
 ffprobe -rtsp_transport tcp -analyzeduration 10M -probesize 20M \
   -read_intervals %+10 -v warning -show_streams \
-  "rtsp://USER:PASS@CAMERA-IP/ch0"
+  "rtsp://USER:PASS@CAMERA-IP:554/ch0"
 ```
 
 A live `ffprobe` normally keeps reading until interrupted; `-read_intervals %+10`
