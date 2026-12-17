@@ -509,11 +509,19 @@ class RingBuffer:
 
     def publish_state(self, client, state, message="", component="ring_buffer"):
         topic = f"{self.cfg['mqtt'].get('topic_prefix', 'cameras')}/{self.camera_id}"
-        payload = json.dumps({"camera": self.camera_id, "origin": "camera-manager",
-                              "component": component, "state": state,
-                              "message": message, "timestamp": utc_now()}, ensure_ascii=False)
+        payload = json.dumps({
+            "camera": self.camera_id,
+            "origin": "camera-manager",
+            "component": component,
+            "state": state,
+            "message": message,
+            "error": message if state == "error" else None,
+            "timestamp": utc_now(),
+        }, ensure_ascii=False)
         try:
-            client.publish(topic, payload, qos=1, retain=False)
+            # Errors are retained so ioBroker can still see them after a reconnect.
+            # A successful buffering status replaces a retained ring-buffer error.
+            client.publish(topic, payload, qos=1, retain=(state == "error" or state == "buffering"))
         except Exception:
             logging.exception("[%s] failed to publish %s state", self.camera_id, component)
 
@@ -750,8 +758,9 @@ def main():
     for ring in ring_buffers.values():
         try:
             ring.start()
-        except Exception:
+        except Exception as exc:
             logging.exception("[%s] could not start main-stream ring buffer", ring.camera_id)
+            ring.publish_state(client, "error", f"Could not start main-stream ring buffer: {exc}")
     client.loop_start()
     retry_at = {camera_id: 0.0 for camera_id in cameras}
     try:
@@ -760,14 +769,22 @@ def main():
             for camera_id, ring in ring_buffers.items():
                 if ring.proc is not None and ring.proc.poll() is not None:
                     exit_code = ring.proc.returncode
-                    logging.error("[%s] ring buffer FFmpeg exited (code %s)", camera_id, exit_code)
+                    logging.error("[%s] ring buffer FFmpeg exited unexpectedly (code %s)", camera_id, exit_code)
                     ring_log_tail = ""
                     try:
                         ring_log_tail = (ring.directory / "ffmpeg.log").read_text(
-                            encoding="utf-8", errors="replace")[-1000:]
-                    except Exception:
-                        pass
-                    ring.publish_state(client, "error", f"Ring buffer FFmpeg exited (code {exit_code}): {ring_log_tail[-700:]}")
+                            encoding="utf-8", errors="replace")[-1600:].strip()
+                    except Exception as exc:
+                        ring_log_tail = f"Could not read FFmpeg log: {exc}"
+                    if exit_code == 0:
+                        detail = "FFmpeg ended normally (exit code 0), but the permanent ring buffer must keep running."
+                    else:
+                        detail = f"Ring buffer FFmpeg exited unexpectedly (exit code {exit_code})."
+                    if ring_log_tail:
+                        detail += f" FFmpeg log tail: {ring_log_tail[-900:]}"
+                    else:
+                        detail += " FFmpeg produced no diagnostic output."
+                    ring.publish_state(client, "error", detail)
                     if ring.log_handle:
                         try:
                             ring.log_handle.close()
