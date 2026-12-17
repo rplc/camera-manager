@@ -65,29 +65,49 @@ Edit `config.json`. Configure the OMV share to be mounted persistently (for exam
 `/mnt/omv`) **before** running the programs. Do not assume the sample path exists.
 Check that the service user can create files there.
 
-## MQTT topics
+## MQTT API (one topic per camera)
 
-For camera ID `couch`:
+There is exactly one MQTT topic per camera. For camera `couch`, commands are published to
+`cameras/couch` as JSON. The `state` property is used for both directions, while `origin`
+prevents the manager from interpreting its own status messages as commands.
 
-- Normal recording command: `cameras/couch/rec/cmd`
-- Normal recording state: `cameras/couch/rec/state`
-- KEEP command: `cameras/couch/keep/cmd`
-- KEEP state: `cameras/couch/keep/state`
+Client-to-manager commands (publish with **retain=false**):
 
-Payloads for `rec/cmd` (case-insensitive): `START`, `STOP`, `STATUS`. These control the
-substream recording used while the dogs are home alone. `START` starts a stream-copy
-FFmpeg segment recording; `STOP` finalizes the current MP4 segment; `STATUS` republishes
-the current state.
+```json
+{"origin":"mqtt-broker","state":"start"}
+{"origin":"mqtt-broker","state":"stop"}
+{"origin":"mqtt-broker","state":"keep"}
+{"origin":"mqtt-broker","state":"status"}
+```
 
-Publish `KEEP` (or `SAVE`) to `keep/cmd` to preserve the preceding and following time
-window from the main-stream ring buffer. The default is 300 seconds before and 300 seconds
-after the button press. A second KEEP press during an active capture extends the existing
-capture rather than creating a duplicate overlapping clip. The result is written to
-`storage.highlights_dir/<camera-id>/keep_<camera>_<timestamp>.mp4`.
+- `start` / `stop`: start or stop normal substream recording (e.g. dogs-home-alone state).
+- `keep`: preserve the configured pre-roll and post-roll from the always-on main-stream ring buffer.
+- `status`: request the current normal recording state.
 
-This MQTT API is handled by the manager, not by Thingino. Avoid reusing the same command
-topic for the old Thingino subscriber if you later enable that subscriber; only one
-component should own a topic's behavior.
+Example:
+
+```sh
+mosquitto_pub -h 192.168.5.X -t cameras/couch -m '{"origin":"mqtt-broker","state":"keep"}'
+```
+
+Manager-to-client messages are published on the **same topic**. They contain
+`"origin":"camera-manager"` and a `component` such as `recording`, `ring_buffer`, `keep` or
+`audio`. The manager ignores messages with `origin: camera-manager`, so subscribing to the same
+topic does not create command loops. ioBroker should process messages with
+`origin: "camera-manager"` as status only and should not echo them back as commands. Use
+`origin: "mqtt-broker"` for commands. Do not retain commands from ioBroker/the MQTT side: a retained `start` or
+`keep` could be replayed after a manager restart.
+
+Examples of manager messages:
+
+```json
+{"camera":"couch","origin":"camera-manager","component":"recording","state":"recording","message":"Session ..."}
+{"camera":"couch","origin":"camera-manager","component":"keep","state":"keeping","message":"Saving 300s before and 300s after trigger"}
+{"camera":"couch","origin":"camera-manager","component":"keep","state":"finished","message":"..."}
+```
+
+`state` is a short status (`starting`, `recording`, `stopped`, `buffering`, `keeping`,
+`finished`, `cancelled` or `error`). `message` contains additional detail.
 
 ## Main-stream ring buffer and KEEP
 
@@ -99,11 +119,11 @@ continuous NAS disk writes. The default is 15-second segments, 48 playlist entri
 five-minute pre-roll and five-minute post-roll.
 
 When KEEP is pressed, completed segments overlapping the requested time window are
-copied to `storage.keep_staging_dir` on persistent storage so HLS can safely recycle its
+copied to `<network_root_path>/recordings/.keep-staging` on persistent storage so HLS can safely recycle its
 RAM segments. After the post-roll is complete, FFmpeg concatenates/remuxes those segments
 into one MP4 without re-encoding. A camera outage can shorten the captured window; the
-KEEP state topic reports success or an error. If the manager is stopped during a KEEP
-capture, that capture is cancelled.
+camera's single MQTT topic reports KEEP progress, success or an error (`component: "keep"`).
+If the manager is stopped during a KEEP capture, that capture is cancelled.
 
 The ring buffer is started automatically for every enabled camera and supervised
 independently of the dogs-home-alone recording state. It reconnects when its FFmpeg
@@ -120,16 +140,66 @@ Default configuration values:
 - `keep_pre_seconds`: `300`
 - `keep_post_seconds`: `300`
 
-For a hard 3 GB limit, mount a dedicated tmpfs at the configured directory. Add this
-line to `/etc/fstab` (create the mountpoint first):
+For a hard 3 GB limit, mount a dedicated tmpfs at the configured directory. This is
+recommended so the ring buffer cannot consume unbounded shared memory.
+
+1. Create the mountpoint:
 
 ```sh
 sudo mkdir -p /dev/shm/camera-ring
-# Add to /etc/fstab:
-# tmpfs /dev/shm/camera-ring tmpfs rw,nosuid,nodev,noatime,size=3G,mode=1777 0 0
-sudo mount /dev/shm/camera-ring
- df -h /dev/shm/camera-ring
+ls -ld /dev/shm/camera-ring
 ```
+
+Expected: the directory exists. Its effective permissions are checked after the tmpfs is
+mounted in step 5.
+
+2. Edit `/etc/fstab`:
+
+```sh
+sudoedit /etc/fstab
+```
+
+Add this exact line:
+
+```fstab
+tmpfs /dev/shm/camera-ring tmpfs rw,nosuid,nodev,noatime,size=3G,mode=1777 0 0
+```
+
+3. Mount it:
+
+```sh
+sudo mount /dev/shm/camera-ring
+```
+
+If it is already mounted, use `sudo mount -o remount /dev/shm/camera-ring` after changing
+its options. Alternatively, `sudo mount -a` applies all `/etc/fstab` entries.
+
+4. Verify the mount:
+
+```sh
+findmnt -T /dev/shm/camera-ring
+df -h /dev/shm/camera-ring
+mountpoint /dev/shm/camera-ring
+```
+
+Expected output (values/columns may vary slightly):
+
+- `findmnt`: `TARGET` is `/dev/shm/camera-ring`, `FSTYPE` is `tmpfs`, and `OPTIONS`
+  contains `size=3G`.
+- `df -h`: `Filesystem` is `tmpfs`, `Size` is about `3.0G`, and `Mounted on` is
+  `/dev/shm/camera-ring`. `Used` should be close to zero before the manager starts.
+- `mountpoint`: `/dev/shm/camera-ring is a mountpoint`.
+
+5. Check write access as the service user (`rplc` in the supplied systemd example; adjust
+if your service runs under another account):
+
+```sh
+sudo -u rplc touch /dev/shm/camera-ring/.write-test
+sudo -u rplc rm /dev/shm/camera-ring/.write-test
+```
+
+Expected: both commands complete without an error. If they report `Permission denied`,
+check the mount's `mode=1777` option and the service user's permissions.
 
 At 8 Mbit/s per camera, three cameras and roughly 13 minutes of HLS retention require
 about 2.34 GB of RAM in the worst-case estimate. Actual use follows the real camera
@@ -141,11 +211,11 @@ headroom under the current estimate.
 
 Normal recordings are written under:
 
-`recordings_dir/<camera-id>/<session-id>/segment_000000.mp4`
+`<network_root_path>/recordings/<camera-id>/<session-id>/segment_000000.mp4`
 
-They use `video_sub_url` (unless it is absent) and run only when ioBroker sends START,
-for example when the calendar state `dogs home alone` becomes active. STOP terminates
-FFmpeg gracefully and finalizes the current MP4 segment. The offline analyzer only
+They use `video_sub_url` (unless it is absent) and run only when ioBroker publishes
+`{"state":"start"}` to the camera topic, for example when the calendar state
+`dogs home alone` becomes active. Publishing `{"state":"stop"}` terminates FFmpeg gracefully and finalizes the current MP4 segment. The offline analyzer only
 processes sessions with a `SESSION_STOPPED` marker.
 
 The recorder and the main-stream ring buffer use FFmpeg `-c copy`; neither re-encodes
@@ -173,7 +243,15 @@ To enable it:
 2. Set `audio.enabled` to `true`.
 3. Set that camera's `live_audio_analysis` to `true`.
 
-A detected spike sends a Telegram text message if Telegram is configured.
+A detected spike sends a Telegram photo from the main stream. The Telegram photo caption
+contains `Noise spike detected`, the camera ID, measured RMS, threshold and timestamp.
+If the screenshot cannot be captured, a text-only alert is sent instead.
+
+For threshold tuning, set `audio.debug` to `true`. The manager then publishes one debug
+sample per analysis window to the camera's single MQTT topic. The JSON includes
+`component: "audio"`, the current recording `state`, `audio.rms`, `audio.baseline_rms`,
+`audio.threshold`, `audio.spike`, the number of baseline samples, sample rate and window
+length. Set it back to `false` after tuning to avoid continuous MQTT traffic.
 
 ## Offline motion analysis
 
@@ -187,25 +265,46 @@ Each motion event becomes a short clip cut with FFmpeg stream copy. This avoids 
 re-encoding on the host, but clip boundaries may be approximate because cuts snap to nearby
 keyframes. Clips from one camera/session are concatenated into one highlight MP4.
 
-## NAS link in Telegram
+## NAS network links in Telegram
 
-`storage.highlights_dir` is a **filesystem path mounted on the host**. Telegram cannot turn a
-filesystem path into a remotely clickable link. Set `telegram.link_base_url` to a browser-
-reachable URL that maps to the highlights directory (for example a private OMV web/share
-URL accessible over your WireGuard network), or leave it blank while testing. If blank, the
-notification includes the local path and clearly labels it as a local path, not a link.
+Telegram notifications for KEEP videos and nightly motion highlights use a path mapping
+from the local filesystem mount to a browser-reachable network URL. Configure both values
+under `storage`:
 
-Do not expose the NAS publicly just to make links work. Use an authenticated private URL
-or VPN-reachable endpoint.
+```json
+{
+  "network_root_path": "/mnt/omv/cameras",
+  "network_root_url": "http://192.168.5.X/cameras"
+}
+```
+
+The manager creates and uses these fixed subdirectories below `storage.network_root_path`:
+- `recordings/` for normal recordings
+- `highlights/` for KEEP clips and generated highlights
+- `recordings/.keep-staging/` for temporary KEEP assembly files
+
+These directories are intentionally not configurable separately. Only the common root is set in the configuration.
+
+The local path must be the common root containing `recordings` and `highlights`; the URL
+must point to the corresponding root as exposed by your OMV web server or another HTTP
+file server. For example, a saved file at
+`/mnt/omv/cameras/highlights/couch/keep_couch_20261217_120000.mp4` becomes
+`http://192.168.5.X/cameras/highlights/couch/keep_couch_20261217_120000.mp4` in Telegram.
+
+The URL must actually be reachable from the phone/client opening Telegram (for example
+inside your LAN or over WireGuard). A bare SMB share path is not a browser URL; use an
+HTTP(S) endpoint if you want a directly clickable link. If either mapping value is empty
+or the file is outside the configured local root, the notification falls back to the
+local filesystem path.
 
 ## Test procedure
 
 1. Use one camera, `enabled: true`; disable the other two.
 2. Set `live_audio_analysis: false`, `audio.enabled: false`, and `cleanup.enabled: false`.
 3. Start the service in a terminal and verify that the main-stream ring buffer starts.
-4. Wait at least five minutes, then publish `KEEP` to `cameras/couch/keep/cmd`.
-5. Wait another five minutes; verify the resulting MP4 in `highlights_dir`.
-6. Test normal recording separately by sending `START` and `STOP` to `cameras/couch/rec/cmd`; verify it uses the substream.
+4. Wait at least five minutes, then publish `{"origin":"mqtt-broker","state":"keep"}` to `cameras/couch`.
+5. Wait another five minutes; verify the resulting MP4 in `<network_root_path>/highlights` and its Telegram network link.
+6. Test normal recording separately by publishing `{"origin":"mqtt-broker","state":"start"}` and `{"origin":"mqtt-broker","state":"stop"}` to `cameras/couch`; verify it uses the substream.
 7. Only then enable the other cameras.
 8. Test live audio separately.
 9. Run the analyzer manually against the same config.
@@ -255,32 +354,13 @@ bei einem Alarm ein Einzelbild direkt aus `video_main_url` und sendet es als Tel
 Der Abruf-Timeout wird über `runtime.screenshot_timeout_seconds` (Standard: 10 Sekunden)
 gesteuert.
 
-## MQTT-Fehlerstatus beim Recording
+## MQTT status and errors
 
-Der Retained-State auf `cameras/<camera-id>/rec/state` enthält weiterhin
-`state` und `message`. Zusätzlich enthält er nun `error`: Bei `state: "error"`
-steht dort dieselbe Fehlerbeschreibung, andernfalls ist der Wert `null`.
-
-Beispiel:
-
-```json
-{
-  "camera": "couch",
-  "state": "error",
-  "message": "FFmpeg exited unexpectedly (exit code 1). FFmpeg: ...",
-  "error": "FFmpeg exited unexpectedly (exit code 1). FFmpeg: ...",
-  "timestamp": "2026-11-07T19:00:00+00:00"
-}
-```
-
-Fehler werden unter anderem gemeldet, wenn das Aufnahmeverzeichnis nicht angelegt
-werden kann, FFmpeg nicht gestartet werden kann, FFmpeg bereits während des
-Starts beendet wird oder ein laufender FFmpeg-Prozess unerwartet abstürzt.
-Die letzten FFmpeg-Meldungen werden außerdem in `ffmpeg.log` im jeweiligen
-Session-Verzeichnis gespeichert und bei Prozessfehlern nach Möglichkeit in den
-MQTT-Fehlertext übernommen. Ein FFmpeg-Prozess, der zwar weiterläuft, aber keine
-Daten mehr liefert, kann damit noch nicht in jedem Fall als Fehler erkannt werden.
-
+All status events are published as JSON to the single topic `cameras/<camera-id>`. Every
+manager message has `origin: "camera-manager"`, a `component`, a `state`, a `message` and a
+timestamp. Recording errors include the FFmpeg exit code and, when available, the tail of
+that session's `ffmpeg.log`. Ring-buffer and KEEP errors use the same topic and identify
+their component. Audio debug values are included as an `audio` object when enabled.
 
 ## RTSP troubleshooting
 
@@ -289,7 +369,7 @@ Test RTSP outside the application first, using the same URL and credentials:
 ```sh
 ffprobe -rtsp_transport tcp -analyzeduration 10M -probesize 20M \
   -read_intervals %+10 -v warning -show_streams \
-  "rtsp://USER:PASS@CAMERA-IP:554/ch0"
+  "rtsp://USER:PASS@CAMERA-IP/ch0"
 ```
 
 A live `ffprobe` normally keeps reading until interrupted; `-read_intervals %+10`

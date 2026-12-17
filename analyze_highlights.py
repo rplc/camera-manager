@@ -249,19 +249,25 @@ def make_highlight(session_dir, segments, cfg, output_path):
         shutil.rmtree(tempdir, ignore_errors=True)
 
 
+def network_url_for_path(path, cfg):
+    """Map a local NAS path to its browser/network URL, if configured."""
+    storage = cfg.get("storage", {})
+    local_root = storage.get("network_root_path", "").strip()
+    network_root = storage.get("network_root_url", "").strip().rstrip("/")
+    if not local_root or not network_root:
+        return None
+    try:
+        relative = Path(path).resolve().relative_to(Path(local_root).resolve())
+    except (ValueError, OSError):
+        return None
+    return network_root + "/" + urllib.parse.quote(relative.as_posix(), safe="/")
+
+
 def notify_highlight(row, cfg, telegram):
     path = Path(row["highlight_path"])
-    base = cfg.get("telegram", {}).get("link_base_url", "").rstrip("/")
+    network_url = network_url_for_path(path, cfg)
     text = f"🎬 Kamera-Highlight fertig\nKamera: {row['camera_id']}\nVideo: {path.name}"
-    if base:
-        try:
-            rel = path.relative_to(Path(cfg["storage"]["highlights_dir"]))
-            url = base + "/" + urllib.parse.quote(rel.as_posix(), safe="/")
-            text += f"\n{url}"
-        except ValueError:
-            text += f"\nDateipfad auf NAS: {path}"
-    else:
-        text += f"\nLokaler Dateipfad (kein Web-Link): {path}"
+    text += f"\n{network_url}" if network_url else f"\nLokaler NAS-Pfad: {path}"
     return telegram.send(text)
 
 
@@ -315,14 +321,16 @@ def main():
         format="%(asctime)s %(levelname)s %(message)s"
     )
     storage = cfg["storage"]
-    Path(storage["recordings_dir"]).mkdir(parents=True, exist_ok=True)
-    Path(storage["highlights_dir"]).mkdir(parents=True, exist_ok=True)
+    root = Path(storage["network_root_path"])
+    recording_root = root / "recordings"
+    highlights_root = root / "highlights"
+    recording_root.mkdir(parents=True, exist_ok=True)
+    highlights_root.mkdir(parents=True, exist_ok=True)
     Path(storage["database_path"]).parent.mkdir(parents=True, exist_ok=True)
     db = StateDB(storage["database_path"])
     telegram = Telegram(cfg.get("telegram", {}))
 
     known_cameras = {c["id"] for c in cfg["cameras"]}
-    recording_root = Path(storage["recordings_dir"])
     settle = float(cfg.get("runtime", {}).get("analysis_settle_seconds", 120))
     for camera_id in known_cameras:
         camera_root = recording_root / camera_id
@@ -348,7 +356,7 @@ def main():
             logging.info("Analyzing %s (%d segments)", session_dir, len(segments))
             try:
                 session_stamp = session_dir.name
-                output = Path(storage["highlights_dir"]) / camera_id / f"{camera_id}_{session_stamp}_highlight.mp4"
+                output = highlights_root / camera_id / f"{camera_id}_{session_stamp}_highlight.mp4"
                 highlight = make_highlight(session_dir, segments, cfg, output)
                 if highlight:
                     db.upsert(session_dir, camera_id, status="done", analysis_finished_at=time.time(),

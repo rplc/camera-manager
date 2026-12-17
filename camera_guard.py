@@ -27,6 +27,20 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def network_url_for_path(path, cfg):
+    """Map a local NAS path to its browser/network URL, if configured."""
+    storage = cfg.get("storage", {})
+    local_root = storage.get("network_root_path", "").strip()
+    network_root = storage.get("network_root_url", "").strip().rstrip("/")
+    if not local_root or not network_root:
+        return None
+    try:
+        relative = Path(path).resolve().relative_to(Path(local_root).resolve())
+    except (ValueError, OSError):
+        return None
+    return network_root + "/" + urllib.parse.quote(relative.as_posix(), safe="/")
+
+
 def load_config(path):
     with open(path, "r", encoding="utf-8") as handle:
         cfg = json.load(handle)
@@ -103,6 +117,9 @@ class Telegram:
             f'Content-Disposition: form-data; name="chat_id"\r\n\r\n'
             f"{chat_id}\r\n"
             f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="caption"\r\n\r\n'
+            f"{caption}\r\n"
+            f"--{boundary}\r\n"
             'Content-Disposition: form-data; name="photo"; filename="camera.jpg"\r\n'
             "Content-Type: image/jpeg\r\n\r\n"
         ).encode("utf-8") + image_bytes + f"\r\n--{boundary}--\r\n".encode("ascii")
@@ -124,13 +141,15 @@ class Telegram:
 
 
 class AudioMonitor(threading.Thread):
-    def __init__(self, camera, cfg, runtime_cfg, telegram, stop_event):
+    def __init__(self, camera, cfg, runtime_cfg, telegram, stop_event, mqtt_client=None, state_getter=None):
         super().__init__(daemon=True, name=f"audio-{camera['id']}")
         self.camera = camera
         self.cfg = cfg
         self.runtime_cfg = runtime_cfg
         self.telegram = telegram
         self.stop_event = stop_event
+        self.mqtt_client = mqtt_client
+        self.state_getter = state_getter or (lambda: "recording")
         self.proc = None
         self.last_alert = 0.0
         self.baseline = collections.deque(maxlen=max(10, int(cfg.get("baseline_seconds", 60))))
@@ -178,13 +197,30 @@ class AudioMonitor(threading.Thread):
                     threshold = max(float(self.cfg.get("minimum_rms", 1800)),
                                     baseline * float(self.cfg.get("spike_multiplier", 3.0)))
                     is_spike = len(self.baseline) >= 5 and rms >= threshold
+                    if self.cfg.get("debug", False) and self.mqtt_client is not None:
+                        topic = (f"{self.runtime_cfg.get('mqtt_topic_prefix', 'cameras')}/"
+                                 f"{self.camera['id']}")
+                        payload = {
+                            "camera": self.camera["id"], "origin": "camera-manager",
+                            "component": "audio", "state": self.state_getter(),
+                            "audio": {"rms": round(rms, 1), "baseline_rms": round(baseline, 1),
+                                      "threshold": round(threshold, 1), "spike": bool(is_spike),
+                                      "baseline_samples": len(self.baseline),
+                                      "sample_rate": self.rate, "window_seconds": self.window},
+                            "timestamp": utc_now()
+                        }
+                        try:
+                            self.mqtt_client.publish(topic, json.dumps(payload), qos=0, retain=False)
+                        except Exception:
+                            logging.exception("[%s] failed to publish audio debug values", self.camera["id"])
                     if not is_spike:
                         self.baseline.append(rms)
                     cooldown = float(self.cfg.get("cooldown_seconds", 120))
                     if is_spike and now - self.last_alert >= cooldown:
                         self.last_alert = now
-                        msg = (f"🔊 Lautstärkespitze erkannt: {self.camera['id']}\n"
-                               f"RMS: {rms:.0f}; adaptiver Schwellwert: {threshold:.0f}\n"
+                        msg = (f"🔊 Noise spike detected\n"
+                               f"Kamera: {self.camera['id']}\n"
+                               f"RMS: {rms:.0f}; Schwellwert: {threshold:.0f}\n"
                                f"Zeit: {utc_now()}\n"
                                "Hinweis: Lautstärkespitze, keine zuverlässige Bellerkennung.")
                         if self.cfg.get("telegram_enabled", True):
@@ -193,7 +229,8 @@ class AudioMonitor(threading.Thread):
                                 try:
                                     image_bytes = capture_screenshot(ffmpeg, screenshot_stream_url, self.runtime_cfg)
                                     if not self.telegram.send_photo(image_bytes, msg):
-                                        logging.error("[%s] Telegram screenshot notification failed", self.camera["id"])
+                                        logging.error("[%s] Telegram screenshot notification failed; sending text alert", self.camera["id"])
+                                        self.telegram.send(msg + "\n(Screenshot konnte nicht gesendet werden.)")
                                 except Exception:
                                     logging.exception("[%s] screenshot retrieval/send failed; sending text alert instead",
                                                       self.camera["id"])
@@ -253,9 +290,11 @@ class CameraRecorder:
 
     def _publish_state(self, client, state, message=""):
         self.last_state = state
-        topic = f"{self.cfg['mqtt'].get('topic_prefix', 'cameras')}/{self.camera_id}/rec/state"
+        topic = f"{self.cfg['mqtt'].get('topic_prefix', 'cameras')}/{self.camera_id}"
         payload = json.dumps({
             "camera": self.camera_id,
+            "origin": "camera-manager",
+            "component": "recording",
             "state": state,
             "message": message,
             "error": message if state == "error" else None,
@@ -285,7 +324,7 @@ class CameraRecorder:
             try:
                 storage = self.cfg["storage"]
                 session_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-                self.session_dir = Path(storage["recordings_dir"]) / self.camera_id / session_id
+                self.session_dir = Path(storage["network_root_path"]) / "recordings" / self.camera_id / session_id
                 self.session_dir.mkdir(parents=True, exist_ok=False)
                 (self.session_dir / "SESSION_STARTED").write_text(utc_now() + "\n", encoding="utf-8")
                 output = str(self.session_dir / "segment_%06d.mp4")
@@ -336,7 +375,9 @@ class CameraRecorder:
             if self.cfg.get("audio", {}).get("enabled", False) and self.camera.get("live_audio_analysis", False):
                 self.audio_stop.clear()
                 self.audio_thread = AudioMonitor(
-                    self.camera, self.cfg["audio"], self.cfg["runtime"], self.telegram, self.audio_stop
+                    self.camera, self.cfg["audio"],
+                    {**self.cfg["runtime"], "mqtt_topic_prefix": self.cfg["mqtt"].get("topic_prefix", "cameras")},
+                    self.telegram, self.audio_stop, client, lambda: self.last_state
                 )
                 self.audio_thread.start()
 
@@ -383,9 +424,10 @@ class CameraRecorder:
 
 class RingBuffer:
     """Always-on main-stream HLS ring buffer plus per-camera KEEP capture."""
-    def __init__(self, camera, cfg):
+    def __init__(self, camera, cfg, telegram):
         self.camera = camera
         self.cfg = cfg
+        self.telegram = telegram
         self.runtime = cfg["runtime"]
         self.storage = cfg["storage"]
         self.camera_id = camera["id"]
@@ -465,14 +507,15 @@ class RingBuffer:
         if self.keep_thread and self.keep_thread.is_alive():
             self.keep_thread.join(timeout=5)
 
-    def publish_keep_state(self, client, state, message=""):
-        topic = f"{self.cfg['mqtt'].get('topic_prefix', 'cameras')}/{self.camera_id}/keep/state"
-        payload = json.dumps({"camera": self.camera_id, "state": state,
+    def publish_state(self, client, state, message="", component="ring_buffer"):
+        topic = f"{self.cfg['mqtt'].get('topic_prefix', 'cameras')}/{self.camera_id}"
+        payload = json.dumps({"camera": self.camera_id, "origin": "camera-manager",
+                              "component": component, "state": state,
                               "message": message, "timestamp": utc_now()}, ensure_ascii=False)
         try:
-            client.publish(topic, payload, qos=1, retain=True)
+            client.publish(topic, payload, qos=1, retain=False)
         except Exception:
-            logging.exception("[%s] failed to publish KEEP state", self.camera_id)
+            logging.exception("[%s] failed to publish %s state", self.camera_id, component)
 
     def request_keep(self, client):
         now = datetime.now(timezone.utc)
@@ -481,7 +524,7 @@ class RingBuffer:
         with self.keep_lock:
             if self.keep_active:
                 self.keep_until = max(self.keep_until, now.timestamp() + post)
-                self.publish_keep_state(client, "extending", "Existing KEEP capture extended")
+                self.publish_state(client, "keeping", "Existing KEEP capture extended", "keep")
                 logging.info("[%s] KEEP requested during active capture; extending window", self.camera_id)
                 return
             self.keep_active = True
@@ -491,7 +534,7 @@ class RingBuffer:
             self.keep_thread = threading.Thread(target=self._keep_worker, args=(client, now),
                                                 daemon=True, name=f"keep-{self.camera_id}")
             self.keep_thread.start()
-        self.publish_keep_state(client, "capturing", f"Saving {pre}s before and {post}s after trigger")
+        self.publish_state(client, "keeping", f"Saving {pre}s before and {post}s after trigger", "keep")
         logging.info("[%s] KEEP requested; capturing pre/post-roll", self.camera_id)
 
     def _playlist_entries(self):
@@ -527,7 +570,7 @@ class RingBuffer:
         initial_post = max(1, int(self.storage.get("keep_post_seconds", 300)))
         start_ts = trigger.timestamp() - pre
         job_stamp = trigger.strftime("%Y%m%d_%H%M%S")
-        staging_root = Path(self.storage.get("keep_staging_dir", str(Path(self.storage["recordings_dir"]) / ".keep-staging")))
+        staging_root = Path(self.storage["network_root_path"]) / "recordings" / ".keep-staging"
         staging = staging_root / f"{self.camera_id}_{job_stamp}"
         copied = {}
         hard_timeout = max(120, int(self.runtime.get("reconnect_max_seconds", 60)) * 2)
@@ -563,7 +606,7 @@ class RingBuffer:
                 self.keep_cancel.wait(0.75)
 
             if self.keep_cancel.is_set():
-                self.publish_keep_state(client, "cancelled", "KEEP capture cancelled during shutdown")
+                self.publish_state(client, "cancelled", "KEEP capture cancelled during shutdown", "keep")
                 shutil.rmtree(staging, ignore_errors=True)
                 return
             ordered = sorted(copied.values(), key=lambda item: item[0])
@@ -574,7 +617,7 @@ class RingBuffer:
                 for _, _, path in ordered:
                     escaped = str(path.resolve()).replace("'", "'\\''")
                     handle.write(f"file '{escaped}'\n")
-            output_dir = Path(self.storage["highlights_dir"]) / self.camera_id
+            output_dir = Path(self.storage["network_root_path"]) / "highlights" / self.camera_id
             output_dir.mkdir(parents=True, exist_ok=True)
             output = output_dir / f"keep_{self.camera_id}_{job_stamp}.mp4"
             command = [self.runtime.get("ffmpeg_path", "/usr/bin/ffmpeg"),
@@ -589,12 +632,18 @@ class RingBuffer:
                 raise RuntimeError(f"FFmpeg could not finalize KEEP clip: {detail}")
             actual_seconds = sum(duration for _, duration, _ in ordered)
             actual_pre = max(0, trigger.timestamp() - ordered[0][0])
-            self.publish_keep_state(client, "saved", f"{output}; {len(ordered)} segments, ~{actual_seconds:.0f}s total, ~{actual_pre:.0f}s pre-roll")
+            network_url = network_url_for_path(output, self.cfg)
+            message = f"{output}; {len(ordered)} segments, ~{actual_seconds:.0f}s total, ~{actual_pre:.0f}s pre-roll"
+            self.publish_state(client, "finished", message, "keep")
+            telegram_text = (f"🎬 KEEP-Video gespeichert\nKamera: {self.camera_id}\n"
+                             f"Video: {output.name}\n{network_url or str(output)}")
+            if not self.telegram.send(telegram_text):
+                logging.warning("[%s] KEEP Telegram notification failed", self.camera_id)
             logging.info("[%s] KEEP clip saved: %s (%s segments)", self.camera_id, output, len(ordered))
             shutil.rmtree(staging, ignore_errors=True)
         except Exception as exc:
             logging.exception("[%s] KEEP capture failed", self.camera_id)
-            self.publish_keep_state(client, "error", str(exc))
+            self.publish_state(client, "error", str(exc), "keep")
         finally:
             with self.keep_lock:
                 self.keep_active = False
@@ -611,13 +660,15 @@ def main():
         level=getattr(logging, cfg.get("runtime", {}).get("log_level", "INFO").upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(message)s"
     )
-    Path(cfg["storage"]["recordings_dir"]).mkdir(parents=True, exist_ok=True)
-    Path(cfg["storage"]["highlights_dir"]).mkdir(parents=True, exist_ok=True)
+    root = Path(cfg["storage"]["network_root_path"])
+    (root / "recordings").mkdir(parents=True, exist_ok=True)
+    (root / "highlights").mkdir(parents=True, exist_ok=True)
+    (root / "recordings" / ".keep-staging").mkdir(parents=True, exist_ok=True)
     Path(cfg["storage"]["database_path"]).parent.mkdir(parents=True, exist_ok=True)
 
     telegram = Telegram(cfg.get("telegram", {}))
     cameras = {c["id"]: CameraRecorder(c, cfg, telegram) for c in cfg["cameras"] if c.get("enabled", True)}
-    ring_buffers = {c["id"]: RingBuffer(c, cfg) for c in cfg["cameras"] if c.get("enabled", True)}
+    ring_buffers = {c["id"]: RingBuffer(c, cfg, telegram) for c in cfg["cameras"] if c.get("enabled", True)}
     if not cameras:
         raise SystemExit("No enabled cameras configured")
 
@@ -631,41 +682,46 @@ def main():
         client.username_pw_set(mcfg["username"], mcfg.get("password", ""))
 
     prefix = mcfg.get("topic_prefix", "cameras").strip("/")
+    topic_to_camera = {f"{prefix}/{camera_id}": camera_id for camera_id in cameras}
+
     def on_connect(client_obj, userdata, flags, reason_code, properties=None):
         logging.info("MQTT connected: %s", reason_code)
         for camera_id in cameras:
-            command_topic = f"{prefix}/{camera_id}/rec/cmd"
-            keep_topic = f"{prefix}/{camera_id}/keep/cmd"
-            client_obj.subscribe(command_topic, qos=1)
-            client_obj.subscribe(keep_topic, qos=1)
-            cameras[camera_id]._publish_state(client_obj, "online", "MQTT connected")
-            ring_buffers[camera_id].publish_keep_state(client_obj, "online", "Ring buffer service available")
-            logging.info("Subscribed to %s and %s", command_topic, keep_topic)
+            topic = f"{prefix}/{camera_id}"
+            client_obj.subscribe(topic, qos=1)
+            cameras[camera_id]._publish_state(client_obj, cameras[camera_id].last_state,
+                                              "MQTT connected; send {\"state\":\"start|stop|keep|status\"}")
+            ring_buffers[camera_id].publish_state(client_obj, "buffering", "Main-stream ring buffer service available")
+            logging.info("Subscribed to %s", topic)
 
     def on_message(client_obj, userdata, message):
-        topic_parts = message.topic.split("/")
-        if len(topic_parts) < 4:
-            return
-        camera_id = topic_parts[1]
-        if camera_id not in cameras:
+        camera_id = topic_to_camera.get(message.topic)
+        if camera_id is None:
             logging.warning("Command for unknown/disabled camera topic %s", message.topic)
             return
-        command = message.payload.decode("utf-8", errors="replace").strip().upper()
-        logging.info("MQTT command %s payload=%s", message.topic, command)
         try:
-            if topic_parts[2] == "keep" and command in ("KEEP", "SAVE"):
+            payload = json.loads(message.payload.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("MQTT payload must be a JSON object")
+            # Ignore manager state/debug messages echoed back from the same topic.
+            if payload.get("origin") == "camera-manager":
+                return
+            command = str(payload.get("state", "")).strip().lower()
+            if command not in ("start", "stop", "keep", "status"):
+                logging.warning("[%s] ignored invalid MQTT state command: %r", camera_id, command)
+                return
+            logging.info("MQTT command %s state=%s", message.topic, command)
+            if command == "keep":
                 ring_buffers[camera_id].request_keep(client_obj)
-            elif topic_parts[2] == "rec" and command == "START":
+            elif command == "start":
                 cameras[camera_id].start(client_obj)
-            elif topic_parts[2] == "rec" and command == "STOP":
+            elif command == "stop":
                 cameras[camera_id].stop(client_obj)
-            elif topic_parts[2] == "rec" and command == "STATUS":
+            elif command == "status":
                 cameras[camera_id].status(client_obj)
-            else:
-                cameras[camera_id]._publish_state(client_obj, "ignored", f"Unknown command: {command[:80]}")
         except Exception:
             logging.exception("Command handling failed for %s", camera_id)
-            cameras[camera_id]._publish_state(client_obj, "error", "Command handling exception")
+            cameras[camera_id]._publish_state(client_obj, "error", "Invalid MQTT command or command handling exception")
 
     client.on_connect = on_connect
     client.on_message = on_message
@@ -711,7 +767,7 @@ def main():
                             encoding="utf-8", errors="replace")[-1000:]
                     except Exception:
                         pass
-                    ring.publish_keep_state(client, "error", f"Ring buffer FFmpeg exited (code {exit_code}): {ring_log_tail[-700:]}")
+                    ring.publish_state(client, "error", f"Ring buffer FFmpeg exited (code {exit_code}): {ring_log_tail[-700:]}")
                     if ring.log_handle:
                         try:
                             ring.log_handle.close()
@@ -731,7 +787,7 @@ def main():
                         if ring.proc is not None and ring.proc.poll() is None:
                             ring_retry_count[camera_id] = 0
                             ring_retry_at[camera_id] = float("inf")
-                            ring.publish_keep_state(client, "buffering", "Main-stream ring buffer running")
+                            ring.publish_state(client, "buffering", "Main-stream ring buffer running")
                     except Exception as exc:
                         logging.exception("[%s] ring buffer restart failed", camera_id)
                         ring_retry_count[camera_id] += 1
@@ -739,7 +795,7 @@ def main():
                         maximum = max(initial, int(cfg["runtime"].get("reconnect_max_seconds", 60)))
                         delay = min(maximum, initial * (2 ** min(ring_retry_count[camera_id] - 1, 10)))
                         ring_retry_at[camera_id] = time.monotonic() + delay
-                        ring.publish_keep_state(client, "error", f"Could not restart ring buffer: {exc}; retry in {delay}s")
+                        ring.publish_state(client, "error", f"Could not restart ring buffer: {exc}; retry in {delay}s")
             # Supervise each requested recording. RTSP cameras can be unavailable while
             # booting, updating, or temporarily rejecting credentials; retry indefinitely.
             for camera_id, recorder in cameras.items():

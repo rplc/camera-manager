@@ -11,29 +11,27 @@
   "cameras": [
     {
       "id": "couch",
-      "video_main_url": "rtsp://USERNAME:PASSWORD@192.168.5.X:554/ch0",
-      "video_sub_url": "rtsp://USERNAME:PASSWORD@192.168.5.X:554/ch1",
+      "video_main_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch0",
+      "video_sub_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch1",
       "enabled": true,
       "live_audio_analysis": true
     },
     {
       "id": "kitchen",
-      "video_main_url": "rtsp://USERNAME:PASSWORD@192.168.5.X:554/ch0",
-      "video_sub_url": "rtsp://USERNAME:PASSWORD@192.168.5.X:554/ch1",
+      "video_main_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch0",
+      "video_sub_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch1",
       "enabled": true,
       "live_audio_analysis": true
     },
     {
       "id": "corridor",
-      "video_main_url": "rtsp://USERNAME:PASSWORD@192.168.5.X:554/ch0",
-      "video_sub_url": "rtsp://USERNAME:PASSWORD@192.168.5.X:554/ch1",
+      "video_main_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch0",
+      "video_sub_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch1",
       "enabled": true,
       "live_audio_analysis": true
     }
   ],
   "storage": {
-    "recordings_dir": "/mnt/omv/cameras/recordings",
-    "highlights_dir": "/mnt/omv/cameras/highlights",
     "database_path": "/var/lib/pi-camera-monitor/state.sqlite3",
     "segment_seconds": 300,
     "recording_container": "mp4",
@@ -43,7 +41,8 @@
     "ring_delete_threshold": 4,
     "keep_pre_seconds": 300,
     "keep_post_seconds": 300,
-    "keep_staging_dir": "/mnt/omv/cameras/recordings/.keep-staging"
+    "network_root_path": "/mnt/omv/cameras",
+    "network_root_url": "http://192.168.5.X/cameras"
   },
   "audio": {
     "enabled": true,
@@ -51,9 +50,10 @@
     "analysis_window_seconds": 1.0,
     "minimum_rms": 400,
     "spike_multiplier": 2.0,
-    "baseline_seconds": 20,
-    "cooldown_seconds": 20,
-    "telegram_enabled": true
+    "baseline_seconds": 10,
+    "cooldown_seconds": 10,
+    "telegram_enabled": true,
+    "debug": false
   },
   "motion": {
     "analysis_fps": 1,
@@ -69,7 +69,6 @@
   "telegram": {
     "bot_token": "PUT_BOT_TOKEN_HERE",
     "chat_id": "PUT_CHAT_ID_HERE",
-    "link_base_url": "",
     "send_no_motion_notice": false
   },
   "cleanup": {
