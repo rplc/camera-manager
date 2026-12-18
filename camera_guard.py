@@ -435,6 +435,7 @@ class RingBuffer:
         self.playlist = self.directory / "index.m3u8"
         self.proc = None
         self.log_handle = None
+        self.log_path = None
         self.lock = threading.RLock()
         self.keep_lock = threading.RLock()
         self.keep_active = False
@@ -443,19 +444,40 @@ class RingBuffer:
         self.keep_cancel = threading.Event()
         self.keep_thread = None
 
+    def _prune_ffmpeg_logs(self):
+        """Keep ring-buffer diagnostics bounded by age and file count."""
+        retention_days = max(1, int(self.storage.get("ring_log_retention_days", 7)))
+        max_files = max(1, int(self.storage.get("ring_log_max_files", 20)))
+        cutoff = time.time() - retention_days * 86400
+        logs = sorted(self.directory.glob("ffmpeg*.log"), key=lambda path: path.stat().st_mtime, reverse=True)
+        kept = 0
+        for path in logs:
+            try:
+                expired = path.stat().st_mtime < cutoff
+                over_limit = kept >= max_files
+                if expired or over_limit:
+                    path.unlink(missing_ok=True)
+                    logging.debug("[%s] pruned old ring-buffer log %s", self.camera_id, path.name)
+                else:
+                    kept += 1
+            except OSError as exc:
+                logging.warning("[%s] could not prune ring-buffer log %s: %s", self.camera_id, path, exc)
+
     def start(self):
         with self.lock:
             if self.proc is not None and self.proc.poll() is None:
                 return
             self.directory.mkdir(parents=True, exist_ok=True)
-            # This directory is disposable RAM cache. Remove stale playlist/segments
-            # from a previous manager run before starting a fresh HLS playlist.
+            # The RAM cache is disposable, but FFmpeg diagnostic logs are retained
+            # across restarts and pruned separately using age and count limits.
             for item in self.directory.iterdir():
-                if item.is_file():
-                    try:
-                        item.unlink()
-                    except OSError:
-                        logging.warning("[%s] could not remove stale ring file %s", self.camera_id, item)
+                if not item.is_file() or (item.name.startswith("ffmpeg") and item.suffix == ".log"):
+                    continue
+                try:
+                    item.unlink()
+                except OSError:
+                    logging.warning("[%s] could not remove stale ring file %s", self.camera_id, item)
+            self._prune_ffmpeg_logs()
             segment_seconds = max(2, int(self.storage.get("ring_segment_seconds", 15)))
             list_size = max(10, int(self.storage.get("ring_list_size", 48)))
             delete_threshold = max(2, int(self.storage.get("ring_delete_threshold", 4)))
@@ -471,15 +493,19 @@ class RingBuffer:
                         "-hls_flags", "delete_segments+append_list+omit_endlist+program_date_time+independent_segments",
                         "-hls_segment_filename", str(self.directory / "segment_%09d.ts"),
                         str(self.playlist)]
-            log_path = self.directory / "ffmpeg.log"
+            log_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            log_path = self.directory / f"ffmpeg_{log_stamp}_{os.getpid()}.log"
+            self.log_path = log_path
             self.log_handle = open(log_path, "a", encoding="utf-8")
-            logging.info("[%s] starting permanent main-stream ring buffer", self.camera_id)
+            logging.info("[%s] starting permanent main-stream ring buffer (FFmpeg log: %s)",
+                         self.camera_id, log_path)
             try:
                 self.proc = subprocess.Popen(command, stdin=subprocess.DEVNULL,
                                              stdout=subprocess.DEVNULL, stderr=self.log_handle)
             except Exception:
                 self.log_handle.close()
                 self.log_handle = None
+                self.log_path = None
                 raise
 
     def stop(self):
@@ -769,11 +795,13 @@ def main():
             for camera_id, ring in ring_buffers.items():
                 if ring.proc is not None and ring.proc.poll() is not None:
                     exit_code = ring.proc.returncode
-                    logging.error("[%s] ring buffer FFmpeg exited unexpectedly (code %s)", camera_id, exit_code)
+                    logging.error("[%s] ring buffer FFmpeg exited unexpectedly (code %s); log: %s",
+                                  camera_id, exit_code, ring.log_path or "unknown")
                     ring_log_tail = ""
                     try:
-                        ring_log_tail = (ring.directory / "ffmpeg.log").read_text(
-                            encoding="utf-8", errors="replace")[-1600:].strip()
+                        if ring.log_path:
+                            ring_log_tail = ring.log_path.read_text(
+                                encoding="utf-8", errors="replace")[-1600:].strip()
                     except Exception as exc:
                         ring_log_tail = f"Could not read FFmpeg log: {exc}"
                     if exit_code == 0:

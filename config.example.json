@@ -39,6 +39,8 @@
     "ring_segment_seconds": 15,
     "ring_list_size": 48,
     "ring_delete_threshold": 4,
+    "ring_log_retention_days": 7,
+    "ring_log_max_files": 20,
     "keep_pre_seconds": 300,
     "keep_post_seconds": 300,
     "network_root_path": "/mnt/omv/cameras",

@@ -127,9 +127,13 @@ If the manager is stopped during a KEEP capture, that capture is cancelled.
 
 The ring buffer is started automatically for every enabled camera and supervised
 independently of the dogs-home-alone recording state. It reconnects when its FFmpeg
-process exits. The RAM directory is disposable: a manager restart clears old ring files
-and starts filling a fresh buffer. Allow at least five minutes after startup before
-expecting a full pre-roll.
+process exits. The RAM directory is disposable: a manager restart clears old playlist/segment files
+and starts filling a fresh buffer. FFmpeg diagnostic logs are kept separately across
+ring-buffer restarts, with timestamped filenames (`ffmpeg_<UTC timestamp>_<manager PID>.log`).
+They are pruned on each ring-buffer start by both age and count: defaults are seven days
+and at most 20 logs per camera. This bounds diagnostic-log storage even if a camera
+reconnects repeatedly. Allow at least five minutes after startup before expecting a full
+pre-roll.
 
 Default configuration values:
 
@@ -137,6 +141,8 @@ Default configuration values:
 - `ring_segment_seconds`: `15`
 - `ring_list_size`: `48`
 - `ring_delete_threshold`: `4`
+- `ring_log_retention_days`: `7` (retain per-camera FFmpeg ring-buffer logs for up to seven days)
+- `ring_log_max_files`: `20` (hard per-camera cap on retained ring-buffer FFmpeg logs)
 - `keep_pre_seconds`: `300`
 - `keep_post_seconds`: `300`
 
