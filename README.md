@@ -1,6 +1,6 @@
-# Camera Manager (RTSP ring buffer prototype)
+# Camera Manager (MQTT-configured stream ring buffer)
 
-Python 3 prototype to manage up to three Thingino RTSP camera streams on a Debian/Linux host,
+Python 3 service to manage Thingino camera streams on a Debian/Linux host,
 controlled via MQTT. It deliberately does **not** call Thingino recording commands or
 change camera configuration.
 
@@ -10,33 +10,67 @@ change camera configuration.
   substream recording, and optional live audio spike monitoring.
 - `analyze_highlights.py`: offline motion analysis, event clip assembly, Telegram link
   notification, SQLite job state and optional retention cleanup.
-- `config.example.json`: all stream URLs, storage locations, MQTT, Telegram, thresholds
-  and retention values.
+- `config.example.json`: static settings (storage locations, MQTT, Telegram, thresholds
+  and retention values). Camera URLs are supplied dynamically by ioBroker over MQTT.
 
 This is an initial prototype, not yet a production-hardened surveillance service. Start
 with one camera and a local test directory before enabling all cameras or automatic cleanup.
 
-## Important: stream URL and audio
+## Camera configuration via MQTT
 
-Each camera has two stream URLs: `video_main_url` is the main stream (normally Thingino
-`ch0`, 1920×1080). It is used by the always-on RAM ring buffer and for high-resolution
-alert screenshots. `video_sub_url` is the lower-resolution substream (normally `ch1`,
-for example 768×432). It is used for the normal recording while the dogs are home alone
-and for live audio spike analysis. If omitted, those functions fall back to
-`video_main_url`. Replace the examples with the exact RTSP URLs that VLC successfully
-opens. RTSP inputs use TCP and increased stream-probe limits. The supervisor retries
-when FFmpeg exits; a completely stalled process that never exits may require additional
-watchdog handling. Credentials containing reserved URL characters must be URL-encoded
-(for example `@` as `%40`, `#` as `%23`, and `:` as `%3A`).
+Camera URLs and per-camera options are **not** stored in `config.json`. ioBroker publishes
+the complete camera list as a retained JSON message to `cameras/config` (configurable via
+`mqtt.camera_config_topic`). The Camera Manager subscribes at startup and waits for a valid
+configuration before starting any camera processes. If ioBroker publishes while the manager
+is already running, the new snapshot is applied automatically.
 
-There is no separate screenshot URL: alert screenshots are captured as a single JPEG
-frame from `video_main_url` by FFmpeg. This deliberately keeps screenshots at 1080p;
-the occasional extra main-stream connection for a screenshot is acceptable.
+Example payload (publish with **retain=true**, QoS 1):
 
-The audio detector opens a **second connection** to each camera when enabled. Since the
-camera streams have been fragile, set `cameras[].live_audio_analysis` to `false` at first.
-Verify recording stability before testing live audio. Set `audio.enabled` to `true` only
-when ready.
+```json
+{
+  "origin": "mqtt-broker",
+  "type": "camera-config",
+  "version": 1,
+  "cameras": [
+    {
+      "id": "couch",
+      "video_main_url": "http://192.168.5.130:8080/ch0.mp4?token=CAMERA_TOKEN",
+      "video_sub_url": "http://192.168.5.130:8080/ch1.mp4?token=CAMERA_TOKEN",
+      "live_audio_analysis": true
+    },
+    {
+      "id": "kitchen",
+      "video_main_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch0",
+      "video_sub_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch1",
+      "live_audio_analysis": true
+    }
+  ]
+}
+```
+
+`video_main_url` is used by the permanent main-stream RAM ring buffer and high-resolution
+alert screenshots. `video_sub_url` is used for normal recording and live audio analysis;
+if omitted, those functions fall back to the main URL. `live_audio_analysis` controls whether
+the optional audio monitor is started during normal recording (global `audio.enabled` must
+also be true). A camera present in the array is active; omit it to remove it. There is no
+per-camera `enabled` property. Camera IDs may contain letters, numbers, `_` and `-`.
+
+Use `origin: "mqtt-broker"`, `type: "camera-config"` and `version: 1` exactly. The retained
+configuration is a complete snapshot, not a patch. An empty `cameras` array removes all
+cameras. The manager rejects malformed or unsupported configurations without replacing the
+last valid configuration.
+
+Configuration changes are reconciled per camera: a changed main URL restarts only that
+camera's ring buffer; a changed sub URL or audio flag affects subsequent recording sessions.
+If a camera has a normal recording or KEEP capture in progress, its configuration change or
+removal is deferred until that work finishes. Changes to other cameras are applied immediately.
+
+Camera URLs may contain access tokens. The manager masks `token`, `access_token` and
+`api_key` query values in FFmpeg diagnostic logs and MQTT error details. Keep the retained
+configuration topic access-controlled because it necessarily contains the actual tokens.
+
+There is no separate screenshot URL: alert screenshots are captured as a single JPEG frame
+from `video_main_url` by FFmpeg.
 
 ## Install on Debian
 
@@ -65,7 +99,7 @@ Edit `config.json`. Configure the OMV share to be mounted persistently (for exam
 `/mnt/omv`) **before** running the programs. Do not assume the sample path exists.
 Check that the service user can create files there.
 
-## MQTT API (one topic per camera)
+## MQTT command/status API (one topic per camera)
 
 There is exactly one MQTT topic per camera. For camera `couch`, commands are published to
 `cameras/couch` as JSON. The `state` property is used for both directions, while `origin`
@@ -125,7 +159,7 @@ into one MP4 without re-encoding. A camera outage can shorten the captured windo
 camera's single MQTT topic reports KEEP progress, success or an error (`component: "keep"`).
 If the manager is stopped during a KEEP capture, that capture is cancelled.
 
-The ring buffer is started automatically for every enabled camera and supervised
+The ring buffer is started automatically for every camera in the latest MQTT configuration and supervised
 independently of the dogs-home-alone recording state. It reconnects when its FFmpeg
 process exits. The RAM directory is disposable: a manager restart clears old playlist/segment files
 and starts filling a fresh buffer. FFmpeg diagnostic logs are kept separately across
@@ -305,15 +339,15 @@ local filesystem path.
 
 ## Test procedure
 
-1. Use one camera, `enabled: true`; disable the other two.
-2. Set `live_audio_analysis: false`, `audio.enabled: false`, and `cleanup.enabled: false`.
+1. Publish a retained camera configuration containing only one camera.
+2. Set `live_audio_analysis: false` for that camera, `audio.enabled: false`, and `cleanup.enabled: false`.
 3. Start the service in a terminal and verify that the main-stream ring buffer starts.
 4. Wait at least five minutes, then publish `{"origin":"mqtt-broker","state":"keep"}` to `cameras/couch`.
 5. Wait another five minutes; verify the resulting MP4 in `<network_root_path>/highlights` and its Telegram network link.
 6. Test normal recording separately by publishing `{"origin":"mqtt-broker","state":"start"}` and `{"origin":"mqtt-broker","state":"stop"}` to `cameras/couch`; verify it uses the substream.
-7. Only then enable the other cameras.
+7. Add the remaining cameras to the retained configuration once the first camera is stable.
 8. Test live audio separately.
-9. Run the analyzer manually against the same config.
+9. Run the analyzer manually against the same static config.
 10. Enable cleanup only after verifying notifications and paths.
 
 ## Run manually
@@ -339,24 +373,9 @@ In another shell, publish commands. Run the offline analyzer manually:
 
 ## Audio-Alarm-Screenshots
 
-Für jede Kamera werden zwei Videostreams konfiguriert:
-
-```json
-{
-  "id": "couch",
-  "video_main_url": "rtsp://USER:PASS@CAMERA-IP:554/ch0",
-  "video_sub_url": "rtsp://USER:PASS@CAMERA-IP:554/ch1",
-  "enabled": true,
-  "live_audio_analysis": true
-}
-```
-
-`video_main_url` ist der Hauptstream (1080p) für den permanenten RAM-Ringbuffer und
-hochaufgelöste Telegram-Screenshots. `video_sub_url` ist der kleinere Nebenstream
-(z. B. 768×432) für die normale Aufnahme während `dogs home alone` und die
-Live-Audioanalyse. Falls er fehlt, verwenden diese Funktionen den Hauptstream.
-Ein separates `screenshot_url` ist nicht mehr erforderlich: Das Programm extrahiert
-bei einem Alarm ein Einzelbild direkt aus `video_main_url` und sendet es als Telegram-Foto.
+Die Stream-URLs und `live_audio_analysis` kommen ausschließlich aus dem retained MQTT-
+Kamerakonfigurationsobjekt `cameras/config` (siehe oben). Der Camera Manager extrahiert bei
+einem Alarm ein Einzelbild direkt aus `video_main_url` und sendet es als Telegram-Foto.
 Der Abruf-Timeout wird über `runtime.screenshot_timeout_seconds` (Standard: 10 Sekunden)
 gesteuert.
 
@@ -368,18 +387,17 @@ timestamp. Recording errors include the FFmpeg exit code and, when available, th
 that session's `ffmpeg.log`. Ring-buffer and KEEP errors use the same topic and identify
 their component. Audio debug values are included as an `audio` object when enabled.
 
-## RTSP troubleshooting
+## Stream troubleshooting
 
-Test RTSP outside the application first, using the same URL and credentials:
+Test the configured stream outside the application first, using the same URL and token:
 
 ```sh
-ffprobe -rtsp_transport tcp -analyzeduration 10M -probesize 20M \
-  -read_intervals %+10 -v warning -show_streams \
-  "rtsp://USER:PASS@CAMERA-IP/ch0"
+ffprobe -read_intervals %+10 -v warning -show_streams \
+  "http://CAMERA-IP:8080/ch0.mp4?token=TOKEN"
 ```
 
 A live `ffprobe` normally keeps reading until interrupted; `-read_intervals %+10`
-collects only a short sample. For a recording test, add the same input options before
-`-i`, then use `-t 30 -c copy` and write to a local test directory. A zero-byte output
+collects only a short sample. For a recording test, use `-i URL -t 30 -c copy` and write
+to a local test directory. A zero-byte output
 usually means FFmpeg did not receive/parse usable packets before it was stopped or failed;
 inspect the FFmpeg stderr log rather than relying on VLC's codec display alone.

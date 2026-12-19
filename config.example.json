@@ -6,31 +6,10 @@
     "password": "",
     "client_id": "camera-manager",
     "keepalive_seconds": 30,
-    "topic_prefix": "cameras"
+    "topic_prefix": "cameras",
+    "camera_config_topic": "cameras/config",
+    "camera_config_wait_seconds": 30
   },
-  "cameras": [
-    {
-      "id": "couch",
-      "video_main_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch0",
-      "video_sub_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch1",
-      "enabled": true,
-      "live_audio_analysis": true
-    },
-    {
-      "id": "kitchen",
-      "video_main_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch0",
-      "video_sub_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch1",
-      "enabled": true,
-      "live_audio_analysis": true
-    },
-    {
-      "id": "corridor",
-      "video_main_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch0",
-      "video_sub_url": "rtsp://USERNAME:PASSWORD@192.168.5.X/ch1",
-      "enabled": true,
-      "live_audio_analysis": true
-    }
-  ],
   "storage": {
     "database_path": "/var/lib/pi-camera-monitor/state.sqlite3",
     "segment_seconds": 300,
@@ -50,7 +29,7 @@
     "enabled": true,
     "sample_rate": 8000,
     "analysis_window_seconds": 1.0,
-    "minimum_rms": 400,
+    "minimum_rms": 200,
     "spike_multiplier": 2.0,
     "baseline_seconds": 10,
     "cooldown_seconds": 10,

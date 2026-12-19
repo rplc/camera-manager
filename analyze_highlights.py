@@ -330,7 +330,8 @@ def main():
     db = StateDB(storage["database_path"])
     telegram = Telegram(cfg.get("telegram", {}))
 
-    known_cameras = {c["id"] for c in cfg["cameras"]}
+    # Camera IDs are discovered from recording folders; stream URLs now live in MQTT.
+    known_cameras = {p.name for p in recording_root.iterdir() if p.is_dir() and not p.name.startswith(".")}
     settle = float(cfg.get("runtime", {}).get("analysis_settle_seconds", 120))
     for camera_id in known_cameras:
         camera_root = recording_root / camera_id

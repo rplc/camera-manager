@@ -7,6 +7,8 @@ import collections
 import json
 import logging
 import os
+import queue
+import re
 import signal
 import shutil
 import subprocess
@@ -47,6 +49,81 @@ def load_config(path):
     return cfg
 
 
+
+def redact_sensitive_text(value):
+    """Mask camera access tokens before writing FFmpeg diagnostics or MQTT errors."""
+    text = str(value)
+    return re.sub(r"(?i)([?&](?:token|access_token|api_key)=)[^&\s\"'<>]+", r"\1***", text)
+
+
+def start_logged_process(command, log_path, **popen_kwargs):
+    """Start a subprocess and persist stderr while redacting URL query secrets."""
+    proc = subprocess.Popen(command, stderr=subprocess.PIPE, **popen_kwargs)
+
+    def drain_stderr():
+        try:
+            with open(log_path, "a", encoding="utf-8") as handle:
+                for raw_line in iter(proc.stderr.readline, b""):
+                    line = raw_line.decode("utf-8", errors="replace")
+                    handle.write(redact_sensitive_text(line))
+                    handle.flush()
+        except Exception:
+            logging.exception("Could not write redacted FFmpeg log %s", log_path)
+        finally:
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
+
+    log_thread = threading.Thread(target=drain_stderr, daemon=True,
+                                  name=f"ffmpeg-log-{proc.pid}")
+    log_thread.start()
+    return proc, log_thread
+
+
+def parse_camera_config(payload, config_topic):
+    """Validate and normalize the retained ioBroker camera configuration."""
+    if not isinstance(payload, dict):
+        raise ValueError("camera config must be a JSON object")
+    if payload.get("origin") != "mqtt-broker":
+        raise ValueError("camera config origin must be 'mqtt-broker'")
+    if payload.get("type") != "camera-config":
+        raise ValueError("camera config type must be 'camera-config'")
+    if type(payload.get("version")) is not int or payload.get("version") != 1:
+        raise ValueError("unsupported camera config version")
+    entries = payload.get("cameras")
+    if not isinstance(entries, list):
+        raise ValueError("camera config 'cameras' must be an array")
+
+    cameras = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("each camera entry must be an object")
+        camera_id = str(entry.get("id", "")).strip()
+        if not camera_id or not re.fullmatch(r"[A-Za-z0-9_-]+", camera_id):
+            raise ValueError("camera id must contain only letters, numbers, '_' or '-'")
+        if camera_id == "config":
+            raise ValueError("camera id 'config' is reserved for the configuration topic")
+        if camera_id in cameras:
+            raise ValueError(f"duplicate camera id: {camera_id}")
+        normalized = {"id": camera_id}
+        for key in ("video_main_url", "video_sub_url"):
+            url = str(entry.get(key) or "").strip()
+            if key == "video_main_url" and not url:
+                raise ValueError(f"camera {camera_id}: video_main_url is required")
+            if url:
+                parsed = urllib.parse.urlsplit(url)
+                if parsed.scheme not in ("http", "https", "rtsp") or not parsed.netloc:
+                    raise ValueError(f"camera {camera_id}: {key} must be an absolute HTTP(S) or RTSP URL")
+            normalized[key] = url
+        audio_enabled = entry.get("live_audio_analysis", False)
+        if not isinstance(audio_enabled, bool):
+            raise ValueError(f"camera {camera_id}: live_audio_analysis must be true or false")
+        normalized["live_audio_analysis"] = audio_enabled
+        cameras[camera_id] = normalized
+    return cameras
+
+
 def ffmpeg_input_options(url, runtime_cfg):
     """Options placed before -i; RTSP uses TCP and bounded stream probing."""
     options = []
@@ -69,7 +146,7 @@ def capture_screenshot(ffmpeg_path, url, runtime_cfg):
     result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             timeout=float(runtime_cfg.get("screenshot_timeout_seconds", 10)))
     if result.returncode != 0 or not result.stdout.startswith(b"\xff\xd8\xff"):
-        detail = result.stderr.decode("utf-8", errors="replace")[-500:]
+        detail = redact_sensitive_text(result.stderr.decode("utf-8", errors="replace")[-500:])
         raise RuntimeError(f"FFmpeg screenshot failed (exit {result.returncode}): {detail}")
     return result.stdout
 
@@ -277,6 +354,7 @@ class CameraRecorder:
         self.telegram = telegram
         self.lock = threading.RLock()
         self.proc = None
+        self.log_thread = None
         self.session_dir = None
         self.audio_thread = None
         self.audio_stop = threading.Event()
@@ -345,12 +423,11 @@ class CameraRecorder:
                 "-reset_timestamps", "1", "-segment_format", "mp4",
                 output
             ]
-            logging.info("[%s] starting recording: %s", self.camera_id, " ".join(command[:8]) + " ...")
+            logging.info("[%s] starting recording (input URL redacted)", self.camera_id)
             try:
-                log_handle = open(self.session_dir / "ffmpeg.log", "a", encoding="utf-8")
-                self.proc = subprocess.Popen(command, stdin=subprocess.DEVNULL,
-                                             stdout=subprocess.DEVNULL, stderr=log_handle)
-                log_handle.close()
+                self.proc, self.log_thread = start_logged_process(
+                    command, self.session_dir / "ffmpeg.log", stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL)
             except Exception as exc:
                 logging.exception("[%s] FFmpeg could not start", self.camera_id)
                 self._publish_state(client, "error", f"FFmpeg could not start: {exc}")
@@ -360,6 +437,8 @@ class CameraRecorder:
             time.sleep(max(0.2, startup_wait))
             if self.proc.poll() is not None:
                 exit_code = self.proc.returncode
+                if self.log_thread:
+                    self.log_thread.join(timeout=2)
                 log_tail = ""
                 try:
                     log_tail = (self.session_dir / "ffmpeg.log").read_text(encoding="utf-8", errors="replace")[-1200:]
@@ -370,6 +449,7 @@ class CameraRecorder:
                     detail += f" FFmpeg: {log_tail.strip()[-800:]}"
                 self._publish_state(client, "error", detail)
                 self.proc = None
+                self.log_thread = None
                 return
             self._publish_state(client, "recording", f"Session {session_id}")
             if self.cfg.get("audio", {}).get("enabled", False) and self.camera.get("live_audio_analysis", False):
@@ -408,6 +488,9 @@ class CameraRecorder:
                         proc.kill()
                         proc.wait(timeout=3)
             self.proc = None
+            if self.log_thread:
+                self.log_thread.join(timeout=2)
+                self.log_thread = None
             if self.audio_thread and self.audio_thread.is_alive():
                 self.audio_thread.join(timeout=4)
             self.audio_thread = None
@@ -434,7 +517,7 @@ class RingBuffer:
         self.directory = Path(self.storage.get("ring_buffer_dir", "/dev/shm/camera-ring")) / self.camera_id
         self.playlist = self.directory / "index.m3u8"
         self.proc = None
-        self.log_handle = None
+        self.log_thread = None
         self.log_path = None
         self.lock = threading.RLock()
         self.keep_lock = threading.RLock()
@@ -496,15 +579,13 @@ class RingBuffer:
             log_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             log_path = self.directory / f"ffmpeg_{log_stamp}_{os.getpid()}.log"
             self.log_path = log_path
-            self.log_handle = open(log_path, "a", encoding="utf-8")
             logging.info("[%s] starting permanent main-stream ring buffer (FFmpeg log: %s)",
                          self.camera_id, log_path)
             try:
-                self.proc = subprocess.Popen(command, stdin=subprocess.DEVNULL,
-                                             stdout=subprocess.DEVNULL, stderr=self.log_handle)
+                self.proc, self.log_thread = start_logged_process(
+                    command, log_path, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
             except Exception:
-                self.log_handle.close()
-                self.log_handle = None
+                self.log_thread = None
                 self.log_path = None
                 raise
 
@@ -524,12 +605,9 @@ class RingBuffer:
                     except subprocess.TimeoutExpired:
                         proc.kill()
                         proc.wait(timeout=3)
-            if self.log_handle:
-                try:
-                    self.log_handle.close()
-                except Exception:
-                    pass
-                self.log_handle = None
+            if self.log_thread:
+                self.log_thread.join(timeout=2)
+                self.log_thread = None
         if self.keep_thread and self.keep_thread.is_alive():
             self.keep_thread.join(timeout=5)
 
@@ -701,13 +779,21 @@ def main():
     Path(cfg["storage"]["database_path"]).parent.mkdir(parents=True, exist_ok=True)
 
     telegram = Telegram(cfg.get("telegram", {}))
-    cameras = {c["id"]: CameraRecorder(c, cfg, telegram) for c in cfg["cameras"] if c.get("enabled", True)}
-    ring_buffers = {c["id"]: RingBuffer(c, cfg, telegram) for c in cfg["cameras"] if c.get("enabled", True)}
-    if not cameras:
-        raise SystemExit("No enabled cameras configured")
+    cameras = {}
+    ring_buffers = {}
+    camera_lock = threading.RLock()
+    config_queue = queue.Queue()
+    desired_cameras = None
+    deferred_config_ids = set()
+    ring_retry_at = {}
+    ring_retry_count = {}
+    retry_at = {}
+    retry_count = {}
 
     mcfg = cfg["mqtt"]
-    client_id = mcfg.get("client_id", "pi-camera-monitor")
+    prefix = mcfg.get("topic_prefix", "cameras").strip("/")
+    config_topic = mcfg.get("camera_config_topic", f"{prefix}/config").strip("/")
+    client_id = mcfg.get("client_id", "camera-manager")
     try:
         client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id)
     except AttributeError:
@@ -715,86 +801,220 @@ def main():
     if mcfg.get("username"):
         client.username_pw_set(mcfg["username"], mcfg.get("password", ""))
 
-    prefix = mcfg.get("topic_prefix", "cameras").strip("/")
-    topic_to_camera = {f"{prefix}/{camera_id}": camera_id for camera_id in cameras}
-
     def on_connect(client_obj, userdata, flags, reason_code, properties=None):
         logging.info("MQTT connected: %s", reason_code)
-        for camera_id in cameras:
-            topic = f"{prefix}/{camera_id}"
-            client_obj.subscribe(topic, qos=1)
-            cameras[camera_id]._publish_state(client_obj, cameras[camera_id].last_state,
-                                              "MQTT connected; send {\"state\":\"start|stop|keep|status\"}")
-            ring_buffers[camera_id].publish_state(client_obj, "buffering", "Main-stream ring buffer service available")
-            logging.info("Subscribed to %s", topic)
+        client_obj.subscribe(config_topic, qos=1)
+        logging.info("Subscribed to camera configuration topic %s", config_topic)
+        with camera_lock:
+            current_ids = list(cameras)
+            for camera_id in current_ids:
+                topic = f"{prefix}/{camera_id}"
+                client_obj.subscribe(topic, qos=1)
+                cameras[camera_id]._publish_state(
+                    client_obj, cameras[camera_id].last_state,
+                    'MQTT connected; send {"state":"start|stop|keep|status"}')
+                logging.info("Subscribed to %s", topic)
 
     def on_message(client_obj, userdata, message):
-        camera_id = topic_to_camera.get(message.topic)
-        if camera_id is None:
-            logging.warning("Command for unknown/disabled camera topic %s", message.topic)
+        if message.topic == config_topic:
+            try:
+                payload = json.loads(message.payload.decode("utf-8"))
+                config_queue.put(payload)
+            except Exception as exc:
+                logging.error("Invalid JSON on camera configuration topic %s: %s", config_topic, exc)
             return
-        try:
-            payload = json.loads(message.payload.decode("utf-8"))
-            if not isinstance(payload, dict):
-                raise ValueError("MQTT payload must be a JSON object")
-            # Ignore manager state/debug messages echoed back from the same topic.
-            if payload.get("origin") == "camera-manager":
+        with camera_lock:
+            camera_id = message.topic[len(prefix) + 1:] if message.topic.startswith(prefix + "/") else None
+            recorder = cameras.get(camera_id) if camera_id else None
+            ring = ring_buffers.get(camera_id) if camera_id else None
+            if recorder is None or ring is None:
+                logging.warning("Command for unknown camera topic %s", message.topic)
                 return
-            command = str(payload.get("state", "")).strip().lower()
-            if command not in ("start", "stop", "keep", "status"):
-                logging.warning("[%s] ignored invalid MQTT state command: %r", camera_id, command)
-                return
-            logging.info("MQTT command %s state=%s", message.topic, command)
-            if command == "keep":
-                ring_buffers[camera_id].request_keep(client_obj)
-            elif command == "start":
-                cameras[camera_id].start(client_obj)
-            elif command == "stop":
-                cameras[camera_id].stop(client_obj)
-            elif command == "status":
-                cameras[camera_id].status(client_obj)
-        except Exception:
-            logging.exception("Command handling failed for %s", camera_id)
-            cameras[camera_id]._publish_state(client_obj, "error", "Invalid MQTT command or command handling exception")
+            try:
+                payload = json.loads(message.payload.decode("utf-8"))
+                if not isinstance(payload, dict):
+                    raise ValueError("MQTT payload must be a JSON object")
+                if payload.get("origin") == "camera-manager":
+                    return
+                command = str(payload.get("state", "")).strip().lower()
+                if command not in ("start", "stop", "keep", "status"):
+                    logging.warning("[%s] ignored invalid MQTT state command: %r", camera_id, command)
+                    return
+                logging.info("MQTT command %s state=%s", message.topic, command)
+                if command == "keep":
+                    ring.request_keep(client_obj)
+                elif command == "start":
+                    recorder.start(client_obj)
+                elif command == "stop":
+                    recorder.stop(client_obj)
+                elif command == "status":
+                    recorder.status(client_obj)
+            except Exception:
+                logging.exception("Command handling failed for %s", camera_id)
+                recorder._publish_state(client_obj, "error", "Invalid MQTT command or command handling exception")
 
     client.on_connect = on_connect
     client.on_message = on_message
 
     stop_all = threading.Event()
+
     def shutdown(signum=None, frame=None):
         if stop_all.is_set():
             return
         stop_all.set()
         logging.info("Shutting down")
-        for recorder in cameras.values():
+        with camera_lock:
+            recorder_list = list(cameras.values())
+            ring_list = list(ring_buffers.values())
+        for recorder in recorder_list:
             recorder.stop(client, reason="Service shutdown")
-        for ring in ring_buffers.values():
+        for ring in ring_list:
             ring.stop()
         try:
             client.disconnect()
         except Exception:
             pass
+
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)
 
-    logging.info("Starting Camera Manager for %s", ", ".join(cameras))
-    ring_retry_at = {camera_id: 0.0 for camera_id in ring_buffers}
-    ring_retry_count = {camera_id: 0 for camera_id in ring_buffers}
-    client.connect(mcfg["host"], int(mcfg.get("port", 1883)), int(mcfg.get("keepalive_seconds", 30)))
-    for ring in ring_buffers.values():
-        try:
-            ring.start()
-        except Exception as exc:
-            logging.exception("[%s] could not start main-stream ring buffer", ring.camera_id)
-            ring.publish_state(client, "error", f"Could not start main-stream ring buffer: {exc}")
-    client.loop_start()
-    retry_at = {camera_id: 0.0 for camera_id in cameras}
+    def camera_is_busy(camera_id):
+        recorder = cameras[camera_id]
+        ring = ring_buffers[camera_id]
+        with recorder.lock:
+            recording_busy = recorder.desired_recording or (recorder.proc is not None and recorder.proc.poll() is None)
+        with ring.keep_lock:
+            keep_busy = ring.keep_active
+        return recording_busy or keep_busy
+
+    def reconcile_camera_config():
+        """Apply the latest desired snapshot; defer only cameras with active work."""
+        if desired_cameras is None:
+            return
+        desired_ids = set(desired_cameras)
+        with camera_lock:
+            current_ids = set(cameras)
+
+        for camera_id in sorted(desired_ids):
+            new_camera = desired_cameras[camera_id]
+            if camera_id not in current_ids:
+                recorder = CameraRecorder(new_camera, cfg, telegram)
+                ring = RingBuffer(new_camera, cfg, telegram)
+                with camera_lock:
+                    cameras[camera_id] = recorder
+                    ring_buffers[camera_id] = ring
+                    ring_retry_at[camera_id] = 0.0
+                    ring_retry_count[camera_id] = 0
+                    retry_at[camera_id] = 0.0
+                    retry_count[camera_id] = 0
+                client.subscribe(f"{prefix}/{camera_id}", qos=1)
+                logging.info("[%s] camera added from MQTT configuration", camera_id)
+                try:
+                    ring.start()
+                    if ring.proc and ring.proc.poll() is None:
+                        ring_retry_at[camera_id] = float("inf")
+                        ring.publish_state(client, "buffering", "Main-stream ring buffer running")
+                except Exception as exc:
+                    logging.exception("[%s] could not start main-stream ring buffer", camera_id)
+                    ring.publish_state(client, "error", f"Could not start main-stream ring buffer: {exc}")
+                continue
+
+            with camera_lock:
+                recorder = cameras[camera_id]
+                ring = ring_buffers[camera_id]
+                old_camera = recorder.camera
+                if old_camera == new_camera:
+                    deferred_config_ids.discard(camera_id)
+                    continue
+                if camera_is_busy(camera_id):
+                    if camera_id not in deferred_config_ids:
+                        logging.info("[%s] configuration change deferred until recording/KEEP finishes", camera_id)
+                        deferred_config_ids.add(camera_id)
+                    continue
+
+                main_changed = old_camera.get("video_main_url") != new_camera.get("video_main_url")
+                recorder.camera = new_camera
+                ring.camera = new_camera
+                deferred_config_ids.discard(camera_id)
+                if main_changed:
+                    logging.info("[%s] main-stream URL changed; restarting only this ring buffer", camera_id)
+                    ring.stop()
+                    ring_retry_count[camera_id] = 0
+                    ring_retry_at[camera_id] = 0.0
+                    try:
+                        ring.start()
+                        if ring.proc and ring.proc.poll() is None:
+                            ring_retry_at[camera_id] = float("inf")
+                            ring.publish_state(client, "buffering", "Main-stream ring buffer restarted after configuration change")
+                    except Exception as exc:
+                        logging.exception("[%s] ring buffer restart after configuration change failed", camera_id)
+                        ring.publish_state(client, "error", f"Ring buffer restart failed: {exc}")
+                else:
+                    logging.info("[%s] camera settings updated; no ring-buffer restart required", camera_id)
+
+        # Remove cameras absent from the latest complete snapshot, once they are idle.
+        with camera_lock:
+            remove_ids = set(cameras) - desired_ids
+        for camera_id in sorted(remove_ids):
+            with camera_lock:
+                if camera_id not in cameras:
+                    continue
+                if camera_is_busy(camera_id):
+                    if camera_id not in deferred_config_ids:
+                        logging.info("[%s] removal deferred until recording/KEEP finishes", camera_id)
+                        deferred_config_ids.add(camera_id)
+                    continue
+                recorder = cameras[camera_id]
+                ring = ring_buffers[camera_id]
+                recorder.stop(client, reason="Camera removed from MQTT configuration")
+                ring.stop()
+                client.unsubscribe(f"{prefix}/{camera_id}")
+                cameras.pop(camera_id, None)
+                ring_buffers.pop(camera_id, None)
+                ring_retry_at.pop(camera_id, None)
+                ring_retry_count.pop(camera_id, None)
+                retry_at.pop(camera_id, None)
+                retry_count.pop(camera_id, None)
+                deferred_config_ids.discard(camera_id)
+                logging.info("[%s] camera removed", camera_id)
+
+    logging.info("Starting Camera Manager; waiting for MQTT camera configuration on %s", config_topic)
     try:
+        client.connect(mcfg["host"], int(mcfg.get("port", 1883)), int(mcfg.get("keepalive_seconds", 30)))
+        client.loop_start()
+        wait_seconds = max(1, int(mcfg.get("camera_config_wait_seconds", 30)))
+        wait_warning_at = time.monotonic() + wait_seconds
         while not stop_all.wait(1):
-            # Keep each main-stream ring buffer alive permanently, independent of dog-home-alone state.
-            for camera_id, ring in ring_buffers.items():
+            # Process every queued configuration, retaining only the newest complete snapshot.
+            while True:
+                try:
+                    raw_config = config_queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    parsed = parse_camera_config(raw_config, config_topic)
+                    if parsed != desired_cameras:
+                        desired_cameras = parsed
+                        logging.info("Received valid MQTT camera configuration (%d cameras)", len(parsed))
+                    elif desired_cameras is None:
+                        desired_cameras = parsed
+                except Exception as exc:
+                    logging.error("Rejected MQTT camera configuration: %s", redact_sensitive_text(exc))
+            if desired_cameras is None and time.monotonic() >= wait_warning_at:
+                logging.error("No valid camera configuration received on %s; waiting for retained ioBroker configuration", config_topic)
+                wait_warning_at = time.monotonic() + 60
+            reconcile_camera_config()
+
+            with camera_lock:
+                ring_items = list(ring_buffers.items())
+                recorder_items = list(cameras.items())
+
+            # Keep each main-stream ring buffer alive permanently.
+            for camera_id, ring in ring_items:
                 if ring.proc is not None and ring.proc.poll() is not None:
                     exit_code = ring.proc.returncode
+                    if ring.log_thread:
+                        ring.log_thread.join(timeout=2)
                     logging.error("[%s] ring buffer FFmpeg exited unexpectedly (code %s); log: %s",
                                   camera_id, exit_code, ring.log_path or "unknown")
                     ring_log_tail = ""
@@ -812,14 +1032,9 @@ def main():
                         detail += f" FFmpeg log tail: {ring_log_tail[-900:]}"
                     else:
                         detail += " FFmpeg produced no diagnostic output."
-                    ring.publish_state(client, "error", detail)
-                    if ring.log_handle:
-                        try:
-                            ring.log_handle.close()
-                        except Exception:
-                            pass
-                        ring.log_handle = None
+                    ring.publish_state(client, "error", redact_sensitive_text(detail))
                     ring.proc = None
+                    ring.log_thread = None
                     ring_retry_count[camera_id] += 1
                     initial = max(1, int(cfg["runtime"].get("reconnect_initial_seconds", 5)))
                     maximum = max(initial, int(cfg["runtime"].get("reconnect_max_seconds", 60)))
@@ -841,13 +1056,16 @@ def main():
                         delay = min(maximum, initial * (2 ** min(ring_retry_count[camera_id] - 1, 10)))
                         ring_retry_at[camera_id] = time.monotonic() + delay
                         ring.publish_state(client, "error", f"Could not restart ring buffer: {exc}; retry in {delay}s")
-            # Supervise each requested recording. RTSP cameras can be unavailable while
-            # booting, updating, or temporarily rejecting credentials; retry indefinitely.
-            for camera_id, recorder in cameras.items():
+
+            # Supervise each requested recording.
+            for camera_id, recorder in recorder_items:
                 with recorder.lock:
                     if recorder.proc is not None and recorder.proc.poll() is not None:
                         exit_code = recorder.proc.returncode
+                        if recorder.log_thread:
+                            recorder.log_thread.join(timeout=2)
                         recorder.proc = None
+                        recorder.log_thread = None
                         recorder.audio_stop.set()
                         if recorder.audio_thread and recorder.audio_thread.is_alive():
                             recorder.audio_thread.stop()
@@ -855,14 +1073,13 @@ def main():
                         if recorder.session_dir:
                             try:
                                 log_tail = (recorder.session_dir / "ffmpeg.log").read_text(
-                                    encoding="utf-8", errors="replace"
-                                )[-1200:]
+                                    encoding="utf-8", errors="replace")[-1200:]
                             except Exception:
                                 pass
                         detail = f"FFmpeg exited unexpectedly (exit code {exit_code})."
                         if log_tail.strip():
                             detail += f" FFmpeg: {log_tail.strip()[-800:]}"
-                        recorder._publish_state(client, "error", detail)
+                        recorder._publish_state(client, "error", redact_sensitive_text(detail))
                         recorder.retry_count += 1
                         initial = max(1, int(cfg["runtime"].get("reconnect_initial_seconds", 5)))
                         maximum = max(initial, int(cfg["runtime"].get("reconnect_max_seconds", 60)))
