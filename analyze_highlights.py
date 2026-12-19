@@ -350,8 +350,10 @@ def main():
                         db.upsert(session_dir, camera_id, notified_at=time.time())
                 continue
             segments = sorted(session_dir.glob("segment_*.mp4"))
+            if not segments and (session_dir / "recording.mp4").is_file():
+                segments = [session_dir / "recording.mp4"]
             if not segments:
-                logging.warning("No MP4 segments found in %s", session_dir)
+                logging.warning("No MP4 recording file found in %s", session_dir)
                 continue
             db.upsert(session_dir, camera_id, status="processing", last_error=None)
             logging.info("Analyzing %s (%d segments)", session_dir, len(segments))

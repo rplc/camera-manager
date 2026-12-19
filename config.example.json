@@ -1,6 +1,6 @@
 {
   "mqtt": {
-    "host": "192.168.123.123",
+    "host": "192.168.5.212",
     "port": 1883,
     "username": "",
     "password": "",
@@ -11,15 +11,11 @@
     "camera_config_wait_seconds": 30
   },
   "storage": {
-    "database_path": "/var/lib/pi-camera-monitor/state.sqlite3",
-    "segment_seconds": 300,
-    "recording_container": "mp4",
+    "database_path": "/var/lib/camera-manager/state.sqlite3",
     "ring_buffer_dir": "/dev/shm/camera-ring",
     "ring_segment_seconds": 15,
     "ring_list_size": 48,
     "ring_delete_threshold": 4,
-    "ring_log_retention_days": 7,
-    "ring_log_max_files": 20,
     "keep_pre_seconds": 300,
     "keep_post_seconds": 300,
     "network_root_path": "/mnt/omv/cameras",
@@ -29,7 +25,7 @@
     "enabled": true,
     "sample_rate": 8000,
     "analysis_window_seconds": 1.0,
-    "minimum_rms": 200,
+    "minimum_rms": 400,
     "spike_multiplier": 2.0,
     "baseline_seconds": 10,
     "cooldown_seconds": 10,
@@ -63,15 +59,14 @@
     "log_level": "INFO",
     "ffmpeg_log_level": "warning",
     "shutdown_timeout_seconds": 20,
-    "recording_stale_seconds": 30,
     "analysis_settle_seconds": 120,
-    "screenshot_timeout_seconds": 10,
-    "recording_startup_wait_seconds": 3,
+    "screenshot_timeout_seconds": 8,
     "rtsp_transport": "tcp",
     "analyzeduration": 10000000,
     "probesize": 20000000,
     "reconnect_initial_seconds": 5,
     "reconnect_max_seconds": 60,
-    "keep_finalize_timeout_seconds": 180
+    "keep_finalize_timeout_seconds": 180,
+    "recording_finalize_timeout_seconds": 300
   }
 }

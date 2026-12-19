@@ -1,5 +1,5 @@
 [Unit]
-Description=Camera Manager RTSP ring buffer and recorder
+Description=Camera Manager (single RTSP input, RAM ring buffer and recorder)
 After=network-online.target
 Wants=network-online.target
 
@@ -8,7 +8,7 @@ Type=simple
 User=rplc
 Group=rplc
 WorkingDirectory=/opt/camera-manager
-ExecStart=/opt/camera-manager/.venv/bin/python /opt/camera-manager/camera_guard.py --config /opt/camera-manager/config.json
+ExecStart=/opt/camera-manager/.venv/bin/python /opt/camera-manager/camera_manager.py --config /opt/camera-manager/config.json
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
