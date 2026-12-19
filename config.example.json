@@ -59,7 +59,6 @@
     "log_level": "INFO",
     "ffmpeg_log_level": "warning",
     "shutdown_timeout_seconds": 20,
-    "analysis_settle_seconds": 120,
     "screenshot_timeout_seconds": 8,
     "rtsp_transport": "tcp",
     "analyzeduration": 10000000,

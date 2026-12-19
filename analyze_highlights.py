@@ -190,11 +190,107 @@ def ffprobe_duration(path, cfg):
         return 0.0
 
 
+
+def session_start_time(session_dir):
+    """Return the recording start as an aware datetime, if its marker is valid."""
+    marker = session_dir / "SESSION_STARTED"
+    if not marker.is_file():
+        return None
+    try:
+        value = marker.read_text(encoding="utf-8").strip()
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed
+    except (OSError, ValueError):
+        logging.warning("Could not parse session start marker: %s", marker)
+        return None
+
+
+def detect_audio_spikes(path, cfg, camera_id, start_time=None):
+    """Decode the recording audio and log relative RMS spikes using live-analysis thresholds."""
+    audio_cfg = cfg.get("audio", {})
+    if not audio_cfg.get("enabled", True):
+        return []
+
+    ffmpeg = cfg["runtime"].get("ffmpeg_path", "/usr/bin/ffmpeg")
+    sample_rate = max(1000, int(audio_cfg.get("sample_rate", 8000)))
+    window_seconds = max(0.1, float(audio_cfg.get("analysis_window_seconds", 1.0)))
+    samples_per_window = max(1, int(sample_rate * window_seconds))
+    window_bytes = samples_per_window * 2  # signed 16-bit mono
+    minimum_rms = float(audio_cfg.get("minimum_rms", 1800))
+    multiplier = float(audio_cfg.get("spike_multiplier", 3))
+    baseline_seconds = max(5, int(audio_cfg.get("baseline_seconds", 60)))
+    cooldown = max(0.0, float(audio_cfg.get("cooldown_seconds", 10)))
+    command = [
+        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(path),
+        "-vn", "-ac", "1", "-ar", str(sample_rate), "-f", "s16le", "pipe:1"
+    ]
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    baseline = []
+    spikes = []
+    window_index = 0
+    last_spike = float("-inf")
+    try:
+        while True:
+            raw = proc.stdout.read(window_bytes)
+            if not raw:
+                break
+            # Ignore a final partial window; it is not comparable to full RMS windows.
+            if len(raw) < window_bytes:
+                break
+            samples = np.frombuffer(raw, dtype="<i2").astype(np.float32)
+            rms = float(np.sqrt(np.mean(samples * samples)))
+            baseline_level = float(np.median(baseline)) if baseline else 0.0
+            threshold = max(minimum_rms, baseline_level * multiplier)
+            offset = window_index * window_seconds
+            if len(baseline) >= 5 and rms >= threshold and offset - last_spike >= cooldown:
+                local_stamp = (start_time.timestamp() + offset) if start_time else None
+                if local_stamp is not None:
+                    wall_time = datetime.fromtimestamp(local_stamp).astimezone().strftime("%d.%m.%Y %H:%M:%S")
+                    logging.info("[%s] audio spike at %s (offset=%.1fs, RMS=%.0f, threshold=%.0f)",
+                                 camera_id, wall_time, offset, rms, threshold)
+                else:
+                    logging.info("[%s] audio spike at offset %.1fs (RMS=%.0f, threshold=%.0f)",
+                                 camera_id, offset, rms, threshold)
+                spikes.append((offset, rms, threshold))
+                last_spike = offset
+            else:
+                baseline.append(rms)
+                if len(baseline) > baseline_seconds:
+                    baseline.pop(0)
+            window_index += 1
+    finally:
+        if proc.stdout:
+            proc.stdout.close()
+        try:
+            stderr = proc.stderr.read().decode("utf-8", errors="replace")[-1500:] if proc.stderr else ""
+        finally:
+            proc.wait()
+    if proc.returncode != 0:
+        raise RuntimeError(f"FFmpeg audio decode failed for {path}: {stderr}")
+    logging.info("[%s] %s: audio analysis finished, %d spikes", camera_id, path.name, len(spikes))
+    return spikes
+
+
+def merge_highlight_events(events, merge_gap):
+    """Merge overlapping/nearby motion and audio event windows."""
+    merged = []
+    for start, end, source in sorted(events, key=lambda item: item[0]):
+        if merged and start - merged[-1][1] <= merge_gap:
+            old_start, old_end, sources = merged[-1]
+            merged[-1] = (old_start, max(old_end, end), sources | {source})
+        else:
+            merged.append((start, end, {source}))
+    return merged
+
+
 def make_highlight(session_dir, segments, cfg, output_path):
     mcfg = cfg["motion"]
     pre = float(mcfg.get("pre_roll_seconds", 8))
     post = float(mcfg.get("post_roll_seconds", 12))
     min_clip = float(mcfg.get("min_clip_seconds", 8))
+    merge_gap = float(mcfg.get("merge_gap_seconds", 5))
     ffmpeg = cfg["runtime"].get("ffmpeg_path", "/usr/bin/ffmpeg")
     tempdir = Path(tempfile.mkdtemp(prefix="highlight-", dir=str(session_dir)))
     clip_paths = []
@@ -205,11 +301,24 @@ def make_highlight(session_dir, segments, cfg, output_path):
             if duration <= 0:
                 logging.warning("Could not read duration for %s; skipping", segment)
                 continue
-            events = detect_motion_events(segment, cfg)
-            logging.info("%s: %d motion events", segment.name, len(events))
-            for start, end in events:
-                clip_start = max(0.0, start - pre)
-                clip_end = min(duration, max(end + post, clip_start + min_clip))
+            # Audio and motion events both contribute to the final highlight timeline.
+            # SESSION_STARTED is written by Camera Manager; SESSION_STOPPED is written
+            # only after the MP4 has been finalized.
+            audio_start = session_start_time(session_dir)
+            audio_spikes = detect_audio_spikes(segment, cfg, session_dir.parent.name, audio_start)
+            motion_events = detect_motion_events(segment, cfg)
+            event_windows = [(max(0.0, start - pre), min(duration, end + post), "motion")
+                             for start, end in motion_events]
+            for offset, _rms, _threshold in audio_spikes:
+                event_windows.append((max(0.0, offset - pre), min(duration, offset + post), "audio"))
+            merged_events = merge_highlight_events(event_windows, merge_gap)
+            audio_only = sum(1 for _start, _end, sources in merged_events if sources == {"audio"})
+            combined = sum(1 for _start, _end, sources in merged_events if len(sources) > 1)
+            logging.info("%s: %d motion events, %d audio spikes, %d highlight intervals (%d audio-only, %d combined)",
+                         segment.name, len(motion_events), len(audio_spikes), len(merged_events), audio_only, combined)
+            for start, end, sources in merged_events:
+                clip_start = max(0.0, start)
+                clip_end = min(duration, max(end, clip_start + min_clip))
                 clip_duration = clip_end - clip_start
                 if clip_duration < 1:
                     continue
@@ -225,7 +334,7 @@ def make_highlight(session_dir, segments, cfg, output_path):
                     clip_paths.append(clip_path)
                     clip_num += 1
                 else:
-                    logging.warning("Failed to cut clip from %s: %s", segment, result.stderr[-500:])
+                    logging.warning("Failed to cut %s highlight clip from %s: %s", "+".join(sorted(sources)), segment, result.stderr[-500:])
         if not clip_paths:
             return None
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -332,16 +441,12 @@ def main():
 
     # Camera IDs are discovered from recording folders; stream URLs now live in MQTT.
     known_cameras = {p.name for p in recording_root.iterdir() if p.is_dir() and not p.name.startswith(".")}
-    settle = float(cfg.get("runtime", {}).get("analysis_settle_seconds", 120))
     for camera_id in known_cameras:
         camera_root = recording_root / camera_id
         if not camera_root.exists():
             continue
         for session_dir in sorted(p for p in camera_root.iterdir() if p.is_dir()):
             if not (session_dir / "SESSION_STOPPED").exists():
-                continue
-            if time.time() - (session_dir / "SESSION_STOPPED").stat().st_mtime < settle:
-                logging.info("Waiting for settled session: %s", session_dir)
                 continue
             row = db.get(session_dir)
             if row and row["status"] == "done":

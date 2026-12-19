@@ -123,7 +123,7 @@ sudo journalctl -u camera-manager.service -f
 
 ## Offline-Bewegungsanalyse
 
-`analyze_highlights.py` verarbeitet abgeschlossene Sessions mit `SESSION_STOPPED` und erzeugt Bewegungs-Highlights. Die bestehenden Parameter unter `motion` und `cleanup` bleiben in `config.json` erhalten. Beispiel-Cron siehe `crontab.example`. Die Analyse greift nicht auf Kamerastreams zu.
+`analyze_highlights.py` verarbeitet abgeschlossene Sessions mit `SESSION_STOPPED` und erzeugt Highlights aus Bewegungsereignissen und Audio-Spikes. Audio-Spikes erzeugen dabei eigene Clip-Intervalle mit denselben Vor-/Nachlaufzeiten wie Bewegungsereignisse; zeitlich nahe Ereignisse werden zu einem gemeinsamen Clip zusammengeführt. Die bestehenden Parameter unter `motion` und `cleanup` bleiben in `config.json` erhalten. Beispiel-Cron siehe `crontab.example`. Die Analyse greift nicht auf Kamerastreams zu.
 
 ```bash
 .venv/bin/python analyze_highlights.py --config config.json
