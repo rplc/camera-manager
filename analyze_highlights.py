@@ -96,7 +96,7 @@ class Telegram:
 
 def run_ffmpeg_decode(path, cfg, frame_callback):
     ffmpeg = cfg["runtime"].get("ffmpeg_path", "/usr/bin/ffmpeg")
-    mcfg = cfg["motion"]
+    mcfg = cfg["highlight_video"]
     width = int(mcfg.get("width", 320))
     fps = float(mcfg.get("analysis_fps", 1))
     command = [
@@ -131,7 +131,7 @@ def run_ffmpeg_decode(path, cfg, frame_callback):
 
 
 def detect_motion_events(path, cfg):
-    mcfg = cfg["motion"]
+    mcfg = cfg["highlight_video"]
     subtractor = cv2.createBackgroundSubtractorMOG2(history=120, varThreshold=32, detectShadows=False)
     warmup = int(mcfg.get("warmup_frames", 10))
     threshold = float(mcfg.get("motion_fraction_threshold", 0.018))
@@ -285,25 +285,54 @@ def merge_highlight_events(events, merge_gap):
     return merged
 
 
+def format_video_runtime(seconds):
+    """Format an original-recording offset as H:MM:SS or M:SS."""
+    total = max(0, int(seconds))
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
+
+
+def probe_video_format(path, cfg):
+    ffprobe = cfg["runtime"].get("ffmpeg_path", "/usr/bin/ffmpeg").replace("ffmpeg", "ffprobe")
+    command = [
+        ffprobe, "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height,r_frame_rate",
+        "-of", "json", str(path)
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=15, check=True)
+    streams = json.loads(result.stdout).get("streams", [])
+    if not streams:
+        raise RuntimeError(f"No video stream found in {path}")
+    stream = streams[0]
+    rate = stream.get("r_frame_rate", "25/1")
+    try:
+        numerator, denominator = rate.split("/", 1)
+        fps = float(numerator) / max(1.0, float(denominator))
+    except (ValueError, ZeroDivisionError):
+        fps = 25.0
+    return int(stream["width"]), int(stream["height"]), min(60.0, max(1.0, fps))
+
+
 def make_highlight(session_dir, segments, cfg, output_path):
-    mcfg = cfg["motion"]
+    mcfg = cfg["highlight_video"]
     pre = float(mcfg.get("pre_roll_seconds", 8))
     post = float(mcfg.get("post_roll_seconds", 12))
     min_clip = float(mcfg.get("min_clip_seconds", 8))
     merge_gap = float(mcfg.get("merge_gap_seconds", 5))
+    card_seconds = max(0.0, float(mcfg.get("intro_card_seconds", 5)))
     ffmpeg = cfg["runtime"].get("ffmpeg_path", "/usr/bin/ffmpeg")
     tempdir = Path(tempfile.mkdtemp(prefix="highlight-", dir=str(session_dir)))
-    clip_paths = []
+    output_parts = []
     try:
         clip_num = 0
+        recording_offset = 0.0
         for segment in segments:
             duration = ffprobe_duration(segment, cfg)
             if duration <= 0:
                 logging.warning("Could not read duration for %s; skipping", segment)
                 continue
-            # Audio and motion events both contribute to the final highlight timeline.
-            # SESSION_STARTED is written by Camera Manager; SESSION_STOPPED is written
-            # only after the MP4 has been finalized.
+            width, height, fps = probe_video_format(segment, cfg)
             audio_start = session_start_time(session_dir)
             audio_spikes = detect_audio_spikes(segment, cfg, session_dir.parent.name, audio_start)
             motion_events = detect_motion_events(segment, cfg)
@@ -316,43 +345,73 @@ def make_highlight(session_dir, segments, cfg, output_path):
             combined = sum(1 for _start, _end, sources in merged_events if len(sources) > 1)
             logging.info("%s: %d motion events, %d audio spikes, %d highlight intervals (%d audio-only, %d combined)",
                          segment.name, len(motion_events), len(audio_spikes), len(merged_events), audio_only, combined)
+
             for start, end, sources in merged_events:
                 clip_start = max(0.0, start)
                 clip_end = min(duration, max(end, clip_start + min_clip))
                 clip_duration = clip_end - clip_start
                 if clip_duration < 1:
                     continue
+
+                # Each clip and title card is encoded to a common H.264/AAC format,
+                # so the concat demuxer can join them reliably even though the card
+                # contains silence. The title card shows the clip's offset in the
+                # original recording, including preceding source segments.
+                if card_seconds > 0:
+                    runtime_label = f"Video-Laufzeit {format_video_runtime(recording_offset + clip_start)}"
+                    text_file = tempdir / f"card_{clip_num:04d}.txt"
+                    text_file.write_text(runtime_label, encoding="utf-8")
+                    card_path = tempdir / f"card_{clip_num:04d}.mp4"
+                    card_command = [
+                        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                        "-f", "lavfi", "-i", f"color=c=black:s={width}x{height}:r={fps:.6f}:d={card_seconds:.3f}",
+                        "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+                        "-vf", f"drawtext=fontcolor=white:fontsize=h/18:x=(w-text_w)/2:y=(h-text_h)/2:textfile='{text_file.as_posix()}'",
+                        "-t", f"{card_seconds:.3f}", "-r", f"{fps:.6f}",
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
+                        "-shortest", str(card_path)
+                    ]
+                    card_result = subprocess.run(card_command, capture_output=True, text=True,
+                                                 timeout=max(30, card_seconds * 5))
+                    if card_result.returncode != 0 or not card_path.exists() or card_path.stat().st_size <= 1024:
+                        raise RuntimeError(f"Failed to create highlight title card: {card_result.stderr[-1000:]}")
+                    output_parts.append(card_path)
+
                 clip_path = tempdir / f"clip_{clip_num:04d}.mp4"
                 command = [
                     ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
                     "-ss", f"{clip_start:.3f}", "-i", str(segment), "-t", f"{clip_duration:.3f}",
-                    "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-avoid_negative_ts", "make_zero",
-                    str(clip_path)
+                    "-map", "0:v:0", "-map", "0:a:0?", "-vf", f"fps={fps:.6f},format=yuv420p",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                    "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
+                    "-af", "aresample=async=1:first_pts=0", "-movflags", "+faststart", str(clip_path)
                 ]
-                result = subprocess.run(command, capture_output=True, text=True, timeout=max(60, clip_duration * 3))
+                result = subprocess.run(command, capture_output=True, text=True,
+                                        timeout=max(60, clip_duration * 5))
                 if result.returncode == 0 and clip_path.exists() and clip_path.stat().st_size > 1024:
-                    clip_paths.append(clip_path)
+                    output_parts.append(clip_path)
                     clip_num += 1
                 else:
-                    logging.warning("Failed to cut %s highlight clip from %s: %s", "+".join(sorted(sources)), segment, result.stderr[-500:])
-        if not clip_paths:
+                    raise RuntimeError(f"Failed to encode { '+'.join(sorted(sources)) } highlight clip from {segment}: {result.stderr[-1000:]}")
+            recording_offset += duration
+
+        if not output_parts:
             return None
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        if len(clip_paths) == 1:
-            shutil.move(str(clip_paths[0]), str(output_path))
-        else:
-            concat_file = tempdir / "concat.txt"
-            with concat_file.open("w", encoding="utf-8") as handle:
-                for clip in clip_paths:
-                    escaped = str(clip).replace("'", "'\\''")
-                    handle.write(f"file '{escaped}'\n")
-            command = [
-                ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                "-f", "concat", "-safe", "0", "-i", str(concat_file), "-c", "copy", str(output_path)
-            ]
-            result = subprocess.run(command, capture_output=True, text=True, timeout=600)
-            if result.returncode != 0:
-                raise RuntimeError(f"Failed to concatenate clips: {result.stderr[-1000:]}")
+        concat_file = tempdir / "concat.txt"
+        with concat_file.open("w", encoding="utf-8") as handle:
+            for part in output_parts:
+                escaped = str(part).replace("'", "'\\''")
+                handle.write(f"file '{escaped}'\n")
+        command = [
+            ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "concat", "-safe", "0", "-i", str(concat_file), "-c", "copy", "-movflags", "+faststart",
+            str(output_path)
+        ]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=900)
+        if result.returncode != 0:
+            raise RuntimeError(f"Failed to concatenate highlight timeline: {result.stderr[-1500:]}")
         return output_path
     finally:
         shutil.rmtree(tempdir, ignore_errors=True)

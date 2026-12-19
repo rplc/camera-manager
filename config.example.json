@@ -32,7 +32,7 @@
     "telegram_enabled": true,
     "debug": false
   },
-  "motion": {
+  "highlight_video": {
     "analysis_fps": 1,
     "width": 320,
     "motion_fraction_threshold": 0.018,
@@ -41,7 +41,8 @@
     "pre_roll_seconds": 8,
     "post_roll_seconds": 12,
     "min_clip_seconds": 8,
-    "warmup_frames": 10
+    "warmup_frames": 10,
+    "intro_card_seconds": 3
   },
   "telegram": {
     "bot_token": "PUT_BOT_TOKEN_HERE",
