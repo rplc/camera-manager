@@ -50,10 +50,10 @@
     "send_no_motion_notice": false
   },
   "cleanup": {
-    "enabled": false,
+    "enabled": true,
     "source_video_hours_after_notification": 48,
     "highlight_video_days": 7,
-    "delete_source_if_no_highlight": false
+    "delete_source_if_no_highlight": true
   },
   "runtime": {
     "ffmpeg_path": "/usr/bin/ffmpeg",
