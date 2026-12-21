@@ -92,6 +92,29 @@ Danach starten:
 
 Abhängigkeit: `paho-mqtt>=1.6,<3`.
 
+### FFmpeg Version != 7
+
+**Achtung:** FFmpeg 7.1.6 hat einen ACC Audio Stream bug beim remuxing von RTSP streams. Bitte FFmpeg Version 6.\* oder 8.\* verwenden.
+
+z.B.
+```bash
+cd /tmp
+
+wget https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-20-12-53/ffmpeg-n8.1.4-43-gfc652537fd-linux64-gpl-8.1.tar.xz
+
+tar -xf ffmpeg-n8.1.4-43-gfc652537fd-linux64-gpl-8.1.tar.xz
+
+sudo mkdir -p /opt/ffmpeg-8.1
+
+sudo cp -a ffmpeg-n8.1.4-43-gfc652537fd-linux64-gpl-8.1/. /opt/ffmpeg-8.1/
+```
+
+Und anschließend in der config.json vom camera-manager den Eintrag anpassen:
+
+```json
+"ffmpeg_path": "/opt/ffmpeg-8.1/bin/ffmpeg"
+```
+
 ### systemd
 
 `camera-manager.service.example` nach `/etc/systemd/system/camera-manager.service` kopieren und editieren.
