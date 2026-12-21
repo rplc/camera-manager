@@ -33,18 +33,56 @@ Screenshot: separater HTTP-GET auf screenshot_url (kein zusätzlicher Videostrea
 
 ## Installation
 
+### Ring Buffer
+
+Der Camera Manager legt einen Ring Buffer für jede Kamera im RAM an, um unnötige Schreiboperationen auf der Festplatte zu vermeiden. Standardmäßig wird der Ring Buffer (siehe config.json) unter /dev/shm/camera-ring abgelegt, wobei /dev/shm unter Debian normalerweise automatisch als tmpfs (RAM-Dateisystem) eingebunden wird.
+Somit ist normalerweise keine zusätzliche Konfiguration erforderlicher, zur Überprüfung:
+
+```bash
+findmnt /dev/shm
+# Erwartete Ausgabe:
+# TARGET   SOURCE FSTYPE
+# /dev/shm tmpfs  tmpfs
+
+df -h /dev/shm
+# sollte grob 8GB returnen, Ring-Buffer braucht pro Kamera ca 400MB (abhängig natürlich von Auflösung/Bitrate, ...)
+```
+
+#### tmpfs Einrichtung
+
+Nur notwendig, wenn der Ring-Buffer an einem anderen Ort liegen soll oder /dev/shm kein tmpfs ist.
+
+```bash
+sudo mkdir -p /mnt/camera-ring
+sudo chown "$USER":"$USER" /mnt/camera-ring
+id "$USER"
+# UID und GID vom user merken und die 1000 im folgenden tmpfs Eintrag ersetzen
+
+# Eintrag in /etc/fstab
+tmpfs /mnt/camera-ring tmpfs defaults,size=4G,uid=1000,gid=1000,nosuid,nodev 0 0
+
+# Anschließend in cli
+sudo mount -a
+
+# anschließend Pfad in der config.json anpassen
+```
+
+### Programm Installation/Einrichtung
+
 ```bash
 sudo apt update
 sudo apt install -y ffmpeg python3 python3-venv
 sudo mkdir -p /opt/camera-manager
 sudo chown -R "$USER":"$USER" /opt/camera-manager
+sudo mkdir -p /var/lib/camera-manager
+sudo chown -R "$USER":"$USER" /var/lib/camera-manager
 cd /opt/camera-manager
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 cp config.example.json config.json
 ```
 
-`config.json` anpassen: insbesondere `mqtt.host`, Zugangsdaten falls benötigt, `storage.network_root_path`, `storage.network_root_url` und Telegram-Zugangsdaten. Das NAS muss vor dem Start gemountet sein und der Dienstbenutzer muss dort schreiben dürfen.
+`config.json` anpassen: insbesondere `mqtt.host`, Zugangsdaten falls benötigt, `storage.network_root_path`, `storage.network_root_url` und Telegram-Zugangsdaten. Das NAS muss vor dem Start gemountet sein und der Dienstbenutzer muss dort schreiben dürfen. Für `storage.network_root_path` ruhig die disk-by-uuid verwenden also z.B. `/srv/dev-disk-by-uuid-.../`
 
 Danach starten:
 
@@ -53,6 +91,30 @@ Danach starten:
 ```
 
 Abhängigkeit: `paho-mqtt>=1.6,<3`.
+
+### systemd
+
+`camera-manager.service.example` nach `/etc/systemd/system/camera-manager.service` kopieren und editieren.
+
+```bash
+# Folgendes einfügen, damit sicher gestellt ist, dass der camera-manager Service erst startet, sobald die Festplatte gemounted wurde
+[Unit]
+RequiresMountsFor=/srv/dev-disk-by-uuid-...
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now camera-manager.service
+sudo journalctl -u camera-manager.service -f
+```
+
+### Offline-Bewegungsanalyse
+
+`analyze_highlights.py` verarbeitet abgeschlossene Sessions mit `SESSION_STOPPED` und erzeugt Highlights aus Bewegungsereignissen und Audio-Spikes. Audio-Spikes erzeugen dabei eigene Clip-Intervalle mit denselben Vor-/Nachlaufzeiten wie Bewegungsereignisse; zeitlich nahe Ereignisse werden zu einem gemeinsamen Clip zusammengeführt. Vor jedem Highlight-Clip wird standardmäßig eine 5 Sekunden lange schwarze Titelkarte mit dessen Position im Originalvideo (z. B. „Video-Laufzeit 1:15“) eingeblendet. Die Dauer lässt sich über `highlight_video.intro_card_seconds` ändern; mit `0` wird die Titelkarte deaktiviert. Die Einstellungen für die Highlight-Erstellung liegen unter `highlight_video`; die Einstellungen unter `cleanup` bleiben separat. Beispiel-Cron siehe `crontab.example`. Die Analyse greift nicht auf Kamerastreams zu.
+
+```bash
+.venv/bin/python analyze_highlights.py --config config.json
+```
 
 ## MQTT-Kamerakonfiguration – Version 2
 
@@ -110,24 +172,6 @@ Wichtige Werte in `config.json`:
 | `audio.debug` | zusätzliche RMS-/Baseline-/Schwellwert-Telemetrie auf `cameras/<id>/audio/debug` | `false` |
 
 Die RAM-Belegung hängt vor allem von der tatsächlichen Bitrate des 1080p-Kamerastreams und der Anzahl der Ringbuffer-Segmente ab. Bei drei Kameras bitte `/dev/shm` während des Belastungstests beobachten.
-
-## systemd
-
-`camera-manager.service.example` nach `/etc/systemd/system/camera-manager.service` kopieren, Benutzer/Pfade kontrollieren und aktivieren:
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now camera-manager.service
-sudo journalctl -u camera-manager.service -f
-```
-
-## Offline-Bewegungsanalyse
-
-`analyze_highlights.py` verarbeitet abgeschlossene Sessions mit `SESSION_STOPPED` und erzeugt Highlights aus Bewegungsereignissen und Audio-Spikes. Audio-Spikes erzeugen dabei eigene Clip-Intervalle mit denselben Vor-/Nachlaufzeiten wie Bewegungsereignisse; zeitlich nahe Ereignisse werden zu einem gemeinsamen Clip zusammengeführt. Vor jedem Highlight-Clip wird standardmäßig eine 5 Sekunden lange schwarze Titelkarte mit dessen Position im Originalvideo (z. B. „Video-Laufzeit 1:15“) eingeblendet. Die Dauer lässt sich über `highlight_video.intro_card_seconds` ändern; mit `0` wird die Titelkarte deaktiviert. Die Einstellungen für die Highlight-Erstellung liegen unter `highlight_video`; die Einstellungen unter `cleanup` bleiben separat. Beispiel-Cron siehe `crontab.example`. Die Analyse greift nicht auf Kamerastreams zu.
-
-```bash
-.venv/bin/python analyze_highlights.py --config config.json
-```
 
 ## Fehlerdiagnose
 

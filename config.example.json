@@ -14,7 +14,7 @@
     "database_path": "/var/lib/camera-manager/state.sqlite3",
     "ring_buffer_dir": "/dev/shm/camera-ring",
     "ring_segment_seconds": 15,
-    "ring_list_size": 48,
+    "ring_list_size": 28,
     "ring_delete_threshold": 4,
     "keep_pre_seconds": 300,
     "keep_post_seconds": 300,
