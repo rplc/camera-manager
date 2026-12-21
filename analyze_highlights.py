@@ -179,16 +179,21 @@ def detect_motion_events(path, cfg):
 
 
 def ffprobe_duration(path, cfg):
+    ffmpeg_path = cfg["runtime"].get("ffmpeg_path", "/usr/bin/ffmpeg")
+    ffprobe_path = str(Path(ffmpeg_path).with_name("ffprobe"))
+
     command = [
-        cfg["runtime"].get("ffmpeg_path", "/usr/bin/ffmpeg").replace("ffmpeg", "ffprobe"),
-        "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(path)
+        ffprobe_path,
+        "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", str(path)
     ]
+
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=15, check=True)
         return max(0.0, float(result.stdout.strip()))
-    except Exception:
+    except Exception as exc:
+        logging.warning("ffprobe failed for %s: %s", path, exc)
         return 0.0
-
 
 
 def session_start_time(session_dir):
