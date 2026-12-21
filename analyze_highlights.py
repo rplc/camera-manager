@@ -299,7 +299,8 @@ def format_video_runtime(seconds):
 
 
 def probe_video_format(path, cfg):
-    ffprobe = cfg["runtime"].get("ffmpeg_path", "/usr/bin/ffmpeg").replace("ffmpeg", "ffprobe")
+    ffmpeg_path = cfg["runtime"].get("ffmpeg_path", "/usr/bin/ffmpeg")
+    ffprobe = str(Path(ffmpeg_path).with_name("ffprobe"))
     command = [
         ffprobe, "-v", "error", "-select_streams", "v:0",
         "-show_entries", "stream=width,height,r_frame_rate",
