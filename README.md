@@ -1,73 +1,77 @@
 # Camera Manager
 
-MQTT-gesteuerter Recorder für Thingino-Kameras. Jede Kamera wird **genau einmal** per RTSP geöffnet. Ein einzelner FFmpeg-Prozess erzeugt daraus gleichzeitig den RAM-HLS-Ringbuffer und einen PCM-Audiostream für die optionale Audio-Spike-Analyse.
+MQTT-controlled recorder for Thingino cameras. Each camera is opened **exactly once** via RTSP. A single FFmpeg process simultaneously generates the RAM-based HLS ring buffer and a PCM audio stream for optional audio spike analysis.
 
-## Architektur
+## Architecture
 
 ```text
-Kamera -- eine RTSP/ch0-Verbindung --> ein FFmpeg-Prozess
-                                      |-- HLS-TS-Segmente in /dev/shm (Ringbuffer)
-                                      `-- PCM-Audio über stdout --> Python-Audioanalyse
+Camera -- one RTSP/ch0 connection --> one FFmpeg process
+                                      |-- HLS-TS segments in /dev/shm (ring buffer)
+                                      └-- PCM audio via stdout --> Python audio analysis
 
-Ringbuffer-Segmente --> RECORD: während der Aufnahme auf NAS sichern --> MP4-Segmente
-                    `-> KEEP: -5 min bis +5 min sichern --> ein MP4-Clip
+Ring buffer segments --> RECORD: save to NAS during recording --> MP4 segments
+                     --> KEEP: save -5 min to +5 min --> one MP4 clip
 
-Screenshot: separater HTTP-GET auf screenshot_url (kein zusätzlicher Videostream)
+Screenshot: separate HTTP GET request to screenshot_url (no additional video stream)
 ```
 
-- `RECORD` startet keinen zusätzlichen FFmpeg-Prozess und keine weitere Kameraverbindung. Abgeschlossene Ringbuffer-Segmente werden während der Aufnahme auf das NAS kopiert und beim STOP einzeln ohne Re-Encoding in MP4-Container remuxt. Die resultierende Session enthält `segment_*.mp4` sowie `SESSION_STARTED`/`SESSION_STOPPED` und bleibt damit mit `analyze_highlights.py` kompatibel.
-- `KEEP` kopiert Segmente aus dem RAM-Ringbuffer, einschließlich Vor- und Nachlauf, und fügt sie zu einem MP4 zusammen.
-- Der Ringbuffer liegt ausschließlich unter `storage.ring_buffer_dir` (standardmäßig `/dev/shm/camera-ring`). `ring_list_size` und `ring_segment_seconds` begrenzen den zeitlichen Puffer. Bei 48 × ca. 15 Sekunden stehen rund 12 Minuten zur Verfügung.
-- Audioanalyse liest PCM aus demselben FFmpeg-Prozess. Sie ist nach dem Start standardmäßig deaktiviert und wird je Kamera mit `start_audio`/`stop_audio` geschaltet. Auch wenn sie deaktiviert ist, wird dessen PCM-Ausgabe intern geleert, damit FFmpeg nicht an einer vollen Pipe blockiert. `audio.enabled` ist der zusätzliche globale Freigabeschalter; `audio.debug` veröffentlicht bei aktivierter Analyse Diagnosewerte.
-- Screenshots werden direkt von `screenshot_url` abgerufen. Tokens werden in FFmpeg-Logs bzw. Fehlermeldungen maskiert, soweit sie als URL-Query-Parameter `token`, `access_token` oder `api_key` vorkommen.
+- `RECORD` does not start an additional FFmpeg process or open another camera connection. Completed ring buffer segments are copied to the NAS during recording. When STOP is received, each segment is remuxed individually into an MP4 container without re-encoding. The resulting session contains `segment_*.mp4` files as well as `SESSION_STARTED`/`SESSION_STOPPED` markers and remains compatible with `analyze_highlights.py`.
+- `KEEP` copies segments from the RAM ring buffer, including the pre- and post-roll, and combines them into a single MP4 file.
+- The ring buffer is stored exclusively under `storage.ring_buffer_dir` (default: `/dev/shm/camera-ring`). `ring_list_size` and `ring_segment_seconds` determine the buffer duration. With 48 segments of approximately 15 seconds each, the buffer holds around 12 minutes.
+- Audio analysis reads PCM data from the same FFmpeg process. It is disabled by default after startup and can be enabled or disabled individually for each camera using `start_audio`/`stop_audio`. Even when audio analysis is disabled, the PCM output is continuously drained internally to prevent FFmpeg from blocking on a full pipe. `audio.enabled` is an additional global enable switch; `audio.debug` publishes diagnostic values when analysis is enabled.
+- Screenshots are retrieved directly from `screenshot_url`. Tokens are masked in FFmpeg logs and error messages where they occur as URL query parameters named `token`, `access_token`, or `api_key`.
 
-**Hinweis zu Segmentgrenzen:** RECORD und KEEP arbeiten mit abgeschlossenen HLS-Segmenten. Start und Ende können deshalb um ungefähr eine Segmentlänge verschoben sein. Bei `ring_segment_seconds: 15` ist eine Abweichung von bis zu etwa 15 Sekunden zu erwarten. Die tatsächliche Segmentlänge hängt zusätzlich von den Keyframes der Kamera ab.
+**Note on segment boundaries:** RECORD and KEEP operate on completed HLS segments. Therefore, start and end times may be shifted by approximately one segment duration. With `ring_segment_seconds: 15`, deviations of up to approximately 15 seconds are to be expected. The actual segment duration also depends on the camera's keyframes.
 
-## Dateien
+## Files
 
-- `camera_manager.py` – Hauptprogramm
-- `analyze_highlights.py` – Offline-Bewegungsanalyse der abgeschlossenen RECORD-Sessions
-- `config.example.json` – lokale Konfiguration (MQTT, Speicher, Audio, Telegram, Analyse)
-- `camera-manager.service.example` – systemd-Beispiel
-- `crontab.example` – Beispiel für die regelmäßige Offline-Analyse
+- `camera_manager.py` – Main program
+- `analyze_highlights.py` – Offline motion analysis of completed RECORD sessions
+- `config.example.json` – Example configuration (MQTT, storage, audio, Telegram, analysis)
+- `camera-manager.service.example` – systemd service example
+- `crontab.example` – Example configuration for scheduled offline analysis
 
 ## Installation
 
 ### Ring Buffer
 
-Der Camera Manager legt einen Ring Buffer für jede Kamera im RAM an, um unnötige Schreiboperationen auf der Festplatte zu vermeiden. Standardmäßig wird der Ring Buffer (siehe config.json) unter /dev/shm/camera-ring abgelegt, wobei /dev/shm unter Debian normalerweise automatisch als tmpfs (RAM-Dateisystem) eingebunden wird.
-Somit ist normalerweise keine zusätzliche Konfiguration erforderlicher, zur Überprüfung:
+The Camera Manager creates a ring buffer in RAM for each camera to avoid unnecessary disk writes. By default, the ring buffer (see `config.json`) is stored under `/dev/shm/camera-ring`. On Debian, `/dev/shm` is normally mounted automatically as a tmpfs (RAM-based filesystem).
+
+In most cases, no additional configuration is required. To verify:
 
 ```bash
 findmnt /dev/shm
-# Erwartete Ausgabe:
+# Expected output:
 # TARGET   SOURCE FSTYPE
 # /dev/shm tmpfs  tmpfs
 
 df -h /dev/shm
-# sollte grob 8GB returnen, Ring-Buffer braucht pro Kamera ca 400MB (abhängig natürlich von Auflösung/Bitrate, ...)
+# The available size depends on your system configuration.
+# On a system with 16 GB RAM, this will typically be around 8 GB.
+# The ring buffer requires approximately 400 MB per camera,
+# depending on resolution, bitrate, etc.
 ```
 
-#### tmpfs Einrichtung
+#### Setting up tmpfs
 
-Nur notwendig, wenn der Ring-Buffer an einem anderen Ort liegen soll oder /dev/shm kein tmpfs ist.
+Only necessary if you want to store the ring buffer somewhere else or if `/dev/shm` is not mounted as tmpfs.
 
 ```bash
 sudo mkdir -p /mnt/camera-ring
 sudo chown "$USER":"$USER" /mnt/camera-ring
 id "$USER"
-# UID und GID vom user merken und die 1000 im folgenden tmpfs Eintrag ersetzen
+# Note the user's UID and GID and replace 1000 in the following tmpfs entry.
 
-# Eintrag in /etc/fstab
+# Add the following entry to /etc/fstab:
 tmpfs /mnt/camera-ring tmpfs defaults,size=4G,uid=1000,gid=1000,nosuid,nodev 0 0
 
-# Anschließend in cli
+# Then mount it:
 sudo mount -a
 
-# anschließend Pfad in der config.json anpassen
+# Finally, update the path in config.json.
 ```
 
-### Programm Installation/Einrichtung
+### Program Installation and Setup
 
 ```bash
 sudo apt update
@@ -82,21 +86,22 @@ python3 -m venv .venv
 cp config.example.json config.json
 ```
 
-`config.json` anpassen: insbesondere `mqtt.host`, Zugangsdaten falls benötigt, `storage.network_root_path`, `storage.network_root_url` und Telegram-Zugangsdaten. Das NAS muss vor dem Start gemountet sein und der Dienstbenutzer muss dort schreiben dürfen. Für `storage.network_root_path` ruhig die disk-by-uuid verwenden also z.B. `/srv/dev-disk-by-uuid-.../`
+Edit `config.json`, paying particular attention to `mqtt.host`, credentials if required, `storage.network_root_path`, `storage.network_root_url`, and Telegram credentials.
 
-Danach starten:
+The NAS must be mounted before the service starts, and the service user must have write permissions there. For `storage.network_root_path`, using the disk-by-UUID path is recommended, e.g. `/srv/dev-disk-by-uuid-.../`.
 
-```bash
-.venv/bin/python camera_manager.py --config config.json
-```
+### FFmpeg Version
 
-Abhängigkeit: `paho-mqtt>=1.6,<3`.
+**Important:** FFmpeg 7.1.6 has a bug when remuxing AAC audio streams from RTSP sources. Audio packets are received but are not correctly written to the output files.
 
-### FFmpeg Version != 7
+This issue was reproduced with FFmpeg 7.1.6. FFmpeg 6.1.1 and 8.1.4 have both been tested successfully.
 
-**Achtung:** FFmpeg 7.1.6 hat einen ACC Audio Stream bug beim remuxing von RTSP streams. Bitte FFmpeg Version 6.\* oder 8.\* verwenden.
+**Use FFmpeg 6.x or 8.x. Avoid FFmpeg 7.x unless you have verified that your specific build works correctly.**
 
-z.B.
+If your distribution provides an affected FFmpeg version, install a separate compatible build and configure its binary path in `config.json`.
+
+Example installation of the tested FFmpeg 8.1.4 build:
+
 ```bash
 cd /tmp
 
@@ -109,18 +114,21 @@ sudo mkdir -p /opt/ffmpeg-8.1
 sudo cp -a ffmpeg-n8.1.4-43-gfc652537fd-linux64-gpl-8.1/. /opt/ffmpeg-8.1/
 ```
 
-Und anschließend in der config.json vom camera-manager den Eintrag anpassen:
+Then update the following entry in the Camera Manager's `config.json`:
 
 ```json
 "ffmpeg_path": "/opt/ffmpeg-8.1/bin/ffmpeg"
 ```
 
+The corresponding `ffprobe` path is derived automatically. Make sure that the matching `ffprobe` binary is present in the same directory.
+
 ### systemd
 
-`camera-manager.service.example` nach `/etc/systemd/system/camera-manager.service` kopieren und editieren.
+Copy `camera-manager.service.example` to `/etc/systemd/system/camera-manager.service` and edit it as required.
 
 ```bash
-# Folgendes einfügen, damit sicher gestellt ist, dass der camera-manager Service erst startet, sobald die Festplatte gemounted wurde
+# Add the following to the [Unit] section to ensure that
+# the camera-manager service starts only after the disk is mounted:
 [Unit]
 RequiresMountsFor=/srv/dev-disk-by-uuid-...
 ```
@@ -131,17 +139,27 @@ sudo systemctl enable --now camera-manager.service
 sudo journalctl -u camera-manager.service -f
 ```
 
-### Offline-Bewegungsanalyse
+### Offline Motion Analysis
 
-`analyze_highlights.py` verarbeitet abgeschlossene Sessions mit `SESSION_STOPPED` und erzeugt Highlights aus Bewegungsereignissen und Audio-Spikes. Audio-Spikes erzeugen dabei eigene Clip-Intervalle mit denselben Vor-/Nachlaufzeiten wie Bewegungsereignisse; zeitlich nahe Ereignisse werden zu einem gemeinsamen Clip zusammengeführt. Vor jedem Highlight-Clip wird standardmäßig eine 5 Sekunden lange schwarze Titelkarte mit dessen Position im Originalvideo (z. B. „Video-Laufzeit 1:15“) eingeblendet. Die Dauer lässt sich über `highlight_video.intro_card_seconds` ändern; mit `0` wird die Titelkarte deaktiviert. Die Einstellungen für die Highlight-Erstellung liegen unter `highlight_video`; die Einstellungen unter `cleanup` bleiben separat. Beispiel-Cron siehe `crontab.example`. Die Analyse greift nicht auf Kamerastreams zu.
+`analyze_highlights.py` processes completed sessions containing `SESSION_STOPPED` and generates highlights based on motion events and audio spikes.
+
+Audio spikes create their own clip intervals using the same pre- and post-roll durations as motion events. Events that occur close together in time are merged into a single clip.
+
+By default, a 5-second black title card is inserted before each highlight clip, displaying its position in the original video (e.g. "Video time 1:15"). The duration can be changed using `highlight_video.intro_card_seconds`. Set it to `0` to disable the title card.
+
+Highlight generation settings are located under `highlight_video`; settings under `cleanup` remain separate. See `crontab.example` for an example cron configuration.
+
+The analysis does not access the camera streams.
 
 ```bash
 .venv/bin/python analyze_highlights.py --config config.json
 ```
 
-## MQTT-Kamerakonfiguration – Version 2
+## MQTT Camera Configuration – Version 2
 
-Kamerakonfiguration als retained MQTT-Nachricht auf `cameras/config` (oder dem in `mqtt.camera_config_topic` eingestellten Topic) publizieren. Beispiel:
+Publish the camera configuration as a retained MQTT message to `cameras/config` (or the topic configured in `mqtt.camera_config_topic`).
+
+Example:
 
 ```json
 {
@@ -158,15 +176,15 @@ Kamerakonfiguration als retained MQTT-Nachricht auf `cameras/config` (oder dem i
 }
 ```
 
-- `video_url`: Pflichtfeld, ausschließlich RTSP. Für das vorgesehene Setup `ch0` (1920×1080).
-- `screenshot_url`: optionaler HTTP(S)-JPEG-Endpunkt, z. B. Thingino `/x/ch0.jpg?token=...`.
-- Die Live-Audioanalyse wird nicht mehr über die Kamerakonfiguration gesteuert, sondern je Kamera per MQTT `start_audio`/`stop_audio`.
-- Eine Kamera, die im vollständigen Snapshot fehlt, wird entfernt. Konfigurationsänderungen an einer gerade aufzeichnenden oder KEEP-erfassenden Kamera werden bis zum Ende dieser Aktion zurückgestellt.
-- Die bisherige Version 1 mit `video_main_url`/`video_sub_url` wird bewusst nicht mehr akzeptiert.
+- `video_url`: Required field; RTSP only. For the intended setup, use `ch0` (1920×1080).
+- `screenshot_url`: Optional HTTP(S) JPEG endpoint, e.g. Thingino `/x/ch0.jpg?token=...`.
+- Live audio analysis is no longer controlled through the camera configuration. It is enabled or disabled individually for each camera using MQTT `start_audio`/`stop_audio`.
+- A camera missing from the complete configuration snapshot is removed. Configuration changes for a camera that is currently recording or processing a KEEP request are deferred until that operation has finished.
+- The previous version 1 format using `video_main_url`/`video_sub_url` is intentionally no longer supported.
 
-## MQTT-Befehle und Status
+## MQTT Commands and Status
 
-Befehle gehen an `cameras/<camera-id>` (Prefix konfigurierbar), beispielsweise:
+Commands are sent to `cameras/<camera-id>` (prefix configurable), for example:
 
 ```json
 {"state":"start_rec","origin":"mqtt-broker"}
@@ -177,29 +195,35 @@ Befehle gehen an `cameras/<camera-id>` (Prefix konfigurierbar), beispielsweise:
 {"state":"status","origin":"mqtt-broker"}
 ```
 
-Statusmeldungen haben `origin: camera-manager` und enthalten `component`, `state`, `message`, `error` und `timestamp`. Bei `status` publiziert der Manager getrennte Antworten für `camera`, `recording` und `audio`. Die Recording-States sind `recording`, `idle` und `error` (kein separater `starting`-State); Audio verwendet `analyzing`, `idle` und `error`. Der Manager ignoriert eigene Nachrichten. Fehler und der Zustand `buffering` werden retained publiziert. Befehle werden außerhalb des MQTT-Empfangsthreads abgearbeitet; doppelte Zustellungen werden zusätzlich kurzzeitig dedupliziert.
+Status messages have `origin: camera-manager` and contain `component`, `state`, `message`, `error`, and `timestamp`.
 
-## Speicher- und Betriebsparameter
+For `status` requests, the Manager publishes separate responses for `camera`, `recording`, and `audio`.
 
-Wichtige Werte in `config.json`:
+Recording states are `recording`, `idle`, and `error` (there is no separate `starting` state). Audio uses `analyzing`, `idle`, and `error`.
 
-| Parameter | Bedeutung | Standard |
+The Manager ignores its own messages. Errors and the `buffering` state are published as retained messages. Commands are processed outside the MQTT receive thread; duplicate deliveries are additionally deduplicated for a short period.
+
+## Storage and Runtime Parameters
+
+Important values in `config.json`:
+
+| Parameter | Description | Default |
 |---|---|---:|
-| `storage.ring_buffer_dir` | RAM-Verzeichnis | `/dev/shm/camera-ring` |
-| `storage.ring_segment_seconds` | HLS-Segmentziel | 15 s |
-| `storage.ring_list_size` | Playlist-Länge | 48 |
-| `storage.ring_delete_threshold` | zusätzliche HLS-Segmente vor Löschung | 4 |
-| `storage.keep_pre_seconds` | KEEP-Vorlauf | 300 s |
-| `storage.keep_post_seconds` | KEEP-Nachlauf | 300 s |
-| `audio.enabled` | globale Freigabe der Audio-Spike-Analyse | `true` |
-| `audio.debug` | zusätzliche RMS-/Baseline-/Schwellwert-Telemetrie auf `cameras/<id>/audio/debug` | `false` |
+| `storage.ring_buffer_dir` | RAM directory | `/dev/shm/camera-ring` |
+| `storage.ring_segment_seconds` | Target HLS segment duration | 15 s |
+| `storage.ring_list_size` | Playlist length | 48 |
+| `storage.ring_delete_threshold` | Additional HLS segments before deletion | 4 |
+| `storage.keep_pre_seconds` | KEEP pre-roll | 300 s |
+| `storage.keep_post_seconds` | KEEP post-roll | 300 s |
+| `audio.enabled` | Global audio spike analysis enable switch | `true` |
+| `audio.debug` | Additional RMS/baseline/threshold telemetry on `cameras/<id>/audio/debug` | `false` |
 
-Die RAM-Belegung hängt vor allem von der tatsächlichen Bitrate des 1080p-Kamerastreams und der Anzahl der Ringbuffer-Segmente ab. Bei drei Kameras bitte `/dev/shm` während des Belastungstests beobachten.
+RAM usage mainly depends on the actual bitrate of the 1080p camera stream and the number of ring buffer segments. When using three cameras, monitor `/dev/shm` during load testing.
 
-## Fehlerdiagnose
+## Troubleshooting
 
-- Pro Kamera existiert genau ein FFmpeg-Prozess. `ps` sollte nicht je Funktion einen weiteren RTSP-FFmpeg-Prozess zeigen.
-- FFmpeg-Diagnoseprotokolle liegen unter `<ring_buffer_dir>/<camera-id>/ffmpeg_*.log`.
-- Bei Stream-Abbruch startet der Manager den gemeinsamen Stream mit exponentiellem Backoff neu. Während einer Unterbrechung entstehen erwartungsgemäß Lücken in Ringbuffer und Aufzeichnung.
-- `df -h /dev/shm` kontrolliert den RAM-Dateisystemverbrauch.
-- Zugangsdaten und Token nicht in öffentlich geteilten Logs oder Git-Commits veröffentlichen.
+- There should be exactly one FFmpeg process per camera. Running `ps` should not show additional RTSP FFmpeg processes for individual functions.
+- FFmpeg diagnostic logs are stored under `<ring_buffer_dir>/<camera-id>/ffmpeg_*.log`.
+- If a stream is interrupted, the Manager restarts the shared stream using exponential backoff. Gaps in the ring buffer and recordings are expected during an interruption.
+- Use `df -h /dev/shm` to monitor RAM filesystem usage.
+- Do not publish credentials or tokens in publicly shared logs or Git commits.
