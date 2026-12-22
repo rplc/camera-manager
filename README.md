@@ -155,6 +155,8 @@ The analysis does not access the camera streams.
 .venv/bin/python analyze_highlights.py --config config.json
 ```
 
+For automation see `crontab.example` file.
+
 ## MQTT Camera Configuration – Version 2
 
 Publish the camera configuration as a retained MQTT message to `cameras/config` (or the topic configured in `mqtt.camera_config_topic`).

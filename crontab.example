@@ -1,3 +1,5 @@
-# Example: run offline motion analysis nightly at 03:30
-# Edit with: crontab -e
-30 3 * * * cd /opt/camera-manager && /opt/camera-manager/.venv/bin/python analyze_highlights.py --config /opt/camera-manager/config.json >> /var/log/camera-manager.log 2>&1
+# mkdir -p /opt/camera-manager/logs/
+# then add/edit with: crontab -e
+
+# run offline motion analysis nightly at 03:30
+30 3 * * * cd /opt/camera-manager && /opt/camera-manager/.venv/bin/python analyze_highlights.py --config /opt/camera-manager/config.json >> /opt/camera-manager/logs/highlights.log 2>&1
