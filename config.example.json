@@ -54,8 +54,11 @@
   },
   "cleanup": {
     "enabled": true,
-    "source_video_hours_after_notification": 48,
-    "highlight_video_days": 7,
+    "source_video_days": 7,
+    "highlight_video_days": 30,
+    "failed_data_days": 30,
+    "log_days": 7,
+    "log_dir": "logs",
     "delete_source_if_no_highlight": true
   },
   "runtime": {

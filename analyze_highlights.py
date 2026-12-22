@@ -325,8 +325,8 @@ def make_highlight(session_dir, segments, cfg, output_path):
         for segment in segments:
             duration = ffprobe_duration(segment, cfg)
             if duration <= 0:
-                logging.warning("Could not read duration for %s; skipping", segment)
-                continue
+                # Must not count as "no motion": the source would be deleted after retention.
+                raise RuntimeError(f"Could not read duration for {segment}")
             width, height, fps = probe_video_format(segment, cfg)
             audio_start = session_start_time(session_dir)
             audio_spikes = detect_audio_spikes(segment, cfg, session_dir.parent.name, audio_start)
@@ -434,44 +434,88 @@ def notify_highlight(row, cfg, telegram):
     return telegram.send(text)
 
 
+def newest_mtime(directory):
+    """Age is based on files only, so temporary directories do not rejuvenate a session."""
+    times = [p.stat().st_mtime for p in directory.rglob("*") if p.is_file()]
+    return max(times) if times else directory.stat().st_mtime
+
+
+def delete_directory(directory, reason):
+    try:
+        shutil.rmtree(directory)
+        logging.info("Deleted %s: %s", reason, directory)
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        logging.exception("Failed deleting %s", directory)
+        return False
+
+
 def cleanup_old_files(db, cfg):
     ccfg = cfg.get("cleanup", {})
     if not ccfg.get("enabled", False):
         logging.info("Cleanup disabled in config; no files will be deleted")
         return
     now = time.time()
-    source_hours = float(ccfg.get("source_video_hours_after_notification", 48))
-    highlight_days = float(ccfg.get("highlight_video_days", 7))
-    delete_no_highlight = bool(ccfg.get("delete_source_if_no_highlight", False))
+    source_days = float(ccfg.get("source_video_days", 7))
+    highlight_days = float(ccfg.get("highlight_video_days", 0))  # 0 = keep forever
+    failed_days = float(ccfg.get("failed_data_days", 30))        # 0 = keep forever
+    log_days = float(ccfg.get("log_days", 7))
+    delete_no_highlight = bool(ccfg.get("delete_source_if_no_highlight", True))
+    recording_root = Path(cfg["storage"]["network_root_path"]) / "recordings"
+
+    # 1. Processed sessions: remove the whole session folder.
     for row in db.all():
         session_dir = Path(row["session_path"])
-        if row["status"] == "done" and row["highlight_path"] and row["notified_at"]:
-            if not row["sources_deleted_at"] and now - float(row["notified_at"]) >= source_hours * 3600:
-                try:
-                    if session_dir.exists():
-                        shutil.rmtree(session_dir)
-                    db.upsert(session_dir, row["camera_id"], sources_deleted_at=now)
-                    logging.info("Deleted source session after retention: %s", session_dir)
-                except Exception:
-                    logging.exception("Failed deleting source session %s", session_dir)
-        elif row["status"] == "done" and not row["highlight_path"] and delete_no_highlight and row["analysis_finished_at"]:
-            if not row["sources_deleted_at"] and now - float(row["analysis_finished_at"]) >= source_hours * 3600:
-                try:
-                    if session_dir.exists():
-                        shutil.rmtree(session_dir)
-                    db.upsert(session_dir, row["camera_id"], sources_deleted_at=now)
-                    logging.info("Deleted no-highlight source session after retention: %s", session_dir)
-                except Exception:
-                    logging.exception("Failed deleting no-highlight source session %s", session_dir)
-
-        if row["highlight_path"] and row["highlight_created_at"]:
+        processed = row["status"] == "done" and row["analysis_finished_at"]
+        wanted = row["highlight_path"] or delete_no_highlight
+        if (processed and wanted and not row["sources_deleted_at"]
+                and now - float(row["analysis_finished_at"]) >= source_days * 86400
+                and session_dir.parent.parent == recording_root):
+            if delete_directory(session_dir, "processed recording"):
+                db.upsert(session_dir, row["camera_id"], sources_deleted_at=now)
+        if highlight_days > 0 and row["highlight_path"] and row["highlight_created_at"]:
             if now - float(row["highlight_created_at"]) >= highlight_days * 86400:
                 try:
                     Path(row["highlight_path"]).unlink(missing_ok=True)
                     logging.info("Deleted expired highlight: %s", row["highlight_path"])
-                    db.upsert(row["session_path"], row["camera_id"], highlight_path=None)
-                except Exception:
+                    db.upsert(session_dir, row["camera_id"], highlight_path=None)
+                except OSError:
                     logging.exception("Failed deleting highlight %s", row["highlight_path"])
+
+    # 2. Leftovers that will never be processed: unfinished or repeatedly failing sessions, KEEP staging.
+    if failed_days > 0:
+        for camera_root in recording_root.iterdir():
+            if not camera_root.is_dir():
+                continue
+            staging = camera_root.name == ".keep-staging"
+            if camera_root.name.startswith(".") and not staging:
+                continue
+            for folder in camera_root.iterdir():
+                if not folder.is_dir():
+                    continue
+                if not staging:
+                    row = db.get(folder)
+                    if (folder / "SESSION_STOPPED").exists() and not (row and row["status"] == "failed"):
+                        continue
+                try:
+                    if now - newest_mtime(folder) >= failed_days * 86400:
+                        delete_directory(folder, "unprocessable leftover")
+                except OSError:
+                    logging.exception("Cannot check %s", folder)
+
+    # 3. Log files written by cron.
+    log_dir = Path(ccfg.get("log_dir", "logs"))
+    if not log_dir.is_absolute():
+        log_dir = Path(__file__).resolve().parent / log_dir
+    for log_file in log_dir.glob("*.log*"):
+        try:
+            if now - log_file.stat().st_mtime >= log_days * 86400:
+                log_file.unlink()
+                logging.info("Deleted old log: %s", log_file)
+        except OSError:
+            logging.exception("Failed deleting log %s", log_file)
 
 
 def main():

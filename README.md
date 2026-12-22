@@ -36,6 +36,19 @@ ffmpeg -f concat -safe 0 -i recording_concat.txt -map 0 -c copy recording.mp4
 touch SESSION_STOPPED   # RECORD only, so the analyzer picks the session up
 ```
 
+## Cleanup
+
+Runs at the end of `analyze_highlights.py` (`cleanup.enabled`).
+
+| Key | Default | Effect |
+|---|---:|---|
+| `source_video_days` | 7 | Delete the whole session folder this long after analysis |
+| `highlight_video_days` | 0 | 0 = highlights are never deleted (KEEP videos are never touched) |
+| `failed_data_days` | 30 | Delete unfinished/failed sessions and KEEP staging (0 = never) |
+| `log_days` | 7 | Delete `log_dir/*.log*` and FFmpeg ring logs |
+
+The manager's own log goes to journald; limit it with `SystemMaxUse=` in `journald.conf`.
+
 ## Files
 
 - `camera_manager.py` – Main program

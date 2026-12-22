@@ -97,6 +97,27 @@ def fetch_screenshot(url, timeout=8):
     return data
 
 
+def prune_ffmpeg_logs(ring_root, days):
+    """Delete old FFmpeg logs of all cameras, including cameras no longer configured."""
+    cutoff = time.time() - days * 86400
+    for log_file in Path(ring_root).glob("*/ffmpeg_*.log"):
+        try:
+            if log_file.stat().st_mtime < cutoff: log_file.unlink(missing_ok=True)
+        except OSError as exc:
+            logging.warning("cannot prune FFmpeg log %s: %s", log_file, exc)
+
+
+def append_ffmpeg_log(directory, line, max_bytes=10 * 1024 * 1024):
+    """One file per day with a size cap (the ring directory lives in RAM)."""
+    path = directory / f"ffmpeg_{datetime.now():%Y%m%d}.log"
+    try:
+        if path.exists() and path.stat().st_size > max_bytes:
+            os.replace(path, path.with_suffix(".1.log"))
+        with path.open("a", encoding="utf-8") as out: out.write(line)
+    except OSError as exc:
+        logging.debug("cannot write FFmpeg log %s: %s", path, exc)
+
+
 class Telegram:
     def __init__(self, cfg): self.cfg = cfg
 
@@ -195,14 +216,6 @@ class CameraPipeline:
                 if p.is_file() and not (p.name.startswith("ffmpeg") and p.suffix == ".log"):
                     try: p.unlink()
                     except OSError: logging.warning("[%s] cannot remove stale ring item %s", self.camera_id, p)
-            old_logs = sorted(self.directory.glob("ffmpeg_*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
-            cutoff = time.time() - 7 * 86400
-            for index, log_file in enumerate(old_logs):
-                try:
-                    if index >= 20 or log_file.stat().st_mtime < cutoff:
-                        log_file.unlink(missing_ok=True)
-                except OSError as exc:
-                    logging.warning("[%s] cannot prune FFmpeg log %s: %s", self.camera_id, log_file, exc)
             seg = max(2, int(self.storage.get("ring_segment_seconds", 15)))
             count = max(10, int(self.storage.get("ring_list_size", 48)))
             delete = max(2, int(self.storage.get("ring_delete_threshold", 4)))
@@ -216,18 +229,16 @@ class CameraPipeline:
                     "-hls_segment_filename", str(self.directory / "segment_%09d.ts"), str(self.playlist),
                     "-map", "0:a:0", "-vn", "-ac", "1", "-ar", str(self.detector.sample_rate if self.detector else 8000),
                     "-f", "s16le", "pipe:1"]
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            log_path = self.directory / f"ffmpeg_{stamp}_{os.getpid()}.log"
             self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, start_new_session=True)
-            def drain_stderr(proc=self.proc, path=log_path):
-                with path.open("a", encoding="utf-8") as out:
-                    for raw in iter(proc.stderr.readline, b""):
-                        out.write(redact_sensitive_text(raw.decode(errors="replace"))); out.flush()
+            def drain_stderr(proc=self.proc, directory=self.directory):
+                for raw in iter(proc.stderr.readline, b""):
+                    # Keep reading even if writing fails, otherwise FFmpeg would block.
+                    append_ffmpeg_log(directory, redact_sensitive_text(raw.decode(errors="replace")))
             self.stderr_thread = threading.Thread(target=drain_stderr, daemon=True, name=f"ffmpeg-log-{self.camera_id}")
             self.stderr_thread.start()
             self.audio_thread = threading.Thread(target=self._audio_loop, args=(self.proc,), daemon=True, name=f"audio-{self.camera_id}")
             self.audio_thread.start()
-            logging.info("[%s] started single RTSP input (one FFmpeg process; diagnostics %s)", self.camera_id, log_path)
+            logging.info("[%s] started single RTSP input (one FFmpeg process; diagnostics %s/ffmpeg_*.log)", self.camera_id, self.directory)
 
     def _audio_loop(self, proc):
         """Drain FFmpeg's PCM pipe. Must never block: a full pipe stalls the whole stream."""
@@ -565,11 +576,14 @@ def main():
                 pipeline.publish(c,pipeline.last_state,"MQTT reconnected")
 
     def on_message(c,userdata,msg):
+        # Some brokers (e.g. ioBroker) push all states on connect, ignoring subscriptions.
+        if msg.topic!=config_topic and not msg.topic.startswith(prefix+"/"):
+            logging.debug("Ignoring unsubscribed topic %s",msg.topic); return
         if msg.topic==config_topic:
             try: config_queue.put(json.loads(msg.payload.decode()))
             except Exception as exc: logging.error("Invalid camera config JSON: %s",exc)
             return
-        cid=msg.topic[len(prefix)+1:] if msg.topic.startswith(prefix+"/") else ""
+        cid=msg.topic[len(prefix)+1:]
         if cid not in cameras:
             logging.warning("Command for unknown camera topic %s",msg.topic); return
         try:
@@ -675,7 +689,12 @@ def main():
     logging.info("Starting Camera Manager; waiting for MQTT camera config v2 on %s",config_topic)
     try:
         client.connect(m["host"],int(m.get("port",1883)),int(m.get("keepalive_seconds",30))); client.loop_start()
+        next_log_prune=0
         while not stop_all.wait(1):
+            if time.monotonic()>=next_log_prune:
+                next_log_prune=time.monotonic()+3600
+                prune_ffmpeg_logs(cfg["storage"].get("ring_buffer_dir","/dev/shm/camera-ring"),
+                                  float(cfg.get("cleanup",{}).get("log_days",7)))
             while True:
                 try: raw=config_queue.get_nowait()
                 except queue.Empty: break
