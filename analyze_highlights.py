@@ -19,6 +19,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from audio_detect import create_detector
+
 
 def utc_now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -213,58 +215,45 @@ def session_start_time(session_dir):
 
 
 def detect_audio_spikes(path, cfg, camera_id, start_time=None):
-    """Decode the recording audio and log relative RMS spikes using live-analysis thresholds."""
+    """Decode the recording audio and run the same detector as the live analysis."""
     audio_cfg = cfg.get("audio", {})
     if not audio_cfg.get("enabled", True):
         return []
 
     ffmpeg = cfg["runtime"].get("ffmpeg_path", "/usr/bin/ffmpeg")
-    sample_rate = max(1000, int(audio_cfg.get("sample_rate", 8000)))
-    window_seconds = max(0.1, float(audio_cfg.get("analysis_window_seconds", 1.0)))
-    samples_per_window = max(1, int(sample_rate * window_seconds))
-    window_bytes = samples_per_window * 2  # signed 16-bit mono
-    minimum_rms = float(audio_cfg.get("minimum_rms", 1800))
-    multiplier = float(audio_cfg.get("spike_multiplier", 3))
-    baseline_seconds = max(5, int(audio_cfg.get("baseline_seconds", 60)))
+    detector = create_detector(audio_cfg)
+    hop_bytes = detector.hop_samples * 2  # signed 16-bit mono
     cooldown = max(0.0, float(audio_cfg.get("cooldown_seconds", 10)))
     command = [
         ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(path),
-        "-vn", "-ac", "1", "-ar", str(sample_rate), "-f", "s16le", "pipe:1"
+        "-vn", "-ac", "1", "-ar", str(detector.sample_rate), "-f", "s16le", "pipe:1"
     ]
     proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    baseline = []
     spikes = []
-    window_index = 0
+    hops = 0
     last_spike = float("-inf")
     try:
         while True:
-            raw = proc.stdout.read(window_bytes)
-            if not raw:
+            raw = proc.stdout.read(hop_bytes)
+            # Ignore a final partial window; it is not comparable to full windows.
+            if len(raw) < hop_bytes:
                 break
-            # Ignore a final partial window; it is not comparable to full RMS windows.
-            if len(raw) < window_bytes:
-                break
-            samples = np.frombuffer(raw, dtype="<i2").astype(np.float32)
-            rms = float(np.sqrt(np.mean(samples * samples)))
-            baseline_level = float(np.median(baseline)) if baseline else 0.0
-            threshold = max(minimum_rms, baseline_level * multiplier)
-            offset = window_index * window_seconds
-            if len(baseline) >= 5 and rms >= threshold and offset - last_spike >= cooldown:
-                local_stamp = (start_time.timestamp() + offset) if start_time else None
-                if local_stamp is not None:
-                    wall_time = datetime.fromtimestamp(local_stamp).astimezone().strftime("%d.%m.%Y %H:%M:%S")
-                    logging.info("[%s] audio spike at %s (offset=%.1fs, RMS=%.0f, threshold=%.0f)",
-                                 camera_id, wall_time, offset, rms, threshold)
-                else:
-                    logging.info("[%s] audio spike at offset %.1fs (RMS=%.0f, threshold=%.0f)",
-                                 camera_id, offset, rms, threshold)
-                spikes.append((offset, rms, threshold))
-                last_spike = offset
-            else:
-                baseline.append(rms)
-                if len(baseline) > baseline_seconds:
-                    baseline.pop(0)
-            window_index += 1
+            hops += 1
+            result = detector.process(raw)
+            if not result or not result["hit"]:
+                continue
+            offset = max(0.0, (hops * detector.hop_samples - detector.window_samples) / detector.sample_rate)
+            if offset - last_spike < cooldown:
+                continue
+            what = (f"RMS={result['rms']:.0f}" if result["score"] is None
+                    else f"{result['label']} score={result['score']:.2f}")
+            when = f"offset={offset:.1f}s"
+            if start_time:
+                wall = datetime.fromtimestamp(start_time.timestamp() + offset).astimezone()
+                when = f"{wall.strftime('%d.%m.%Y %H:%M:%S')} ({when})"
+            logging.info("[%s] audio event at %s: %s", camera_id, when, what)
+            spikes.append((offset, result["rms"], result["threshold"]))
+            last_spike = offset
     finally:
         if proc.stdout:
             proc.stdout.close()
@@ -274,7 +263,7 @@ def detect_audio_spikes(path, cfg, camera_id, start_time=None):
             proc.wait()
     if proc.returncode != 0:
         raise RuntimeError(f"FFmpeg audio decode failed for {path}: {stderr}")
-    logging.info("[%s] %s: audio analysis finished, %d spikes", camera_id, path.name, len(spikes))
+    logging.info("[%s] %s: audio analysis finished, %d events (%s)", camera_id, path.name, len(spikes), detector.name)
     return spikes
 
 

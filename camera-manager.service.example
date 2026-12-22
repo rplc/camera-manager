@@ -11,6 +11,9 @@ WorkingDirectory=/opt/camera-manager
 ExecStart=/opt/camera-manager/.venv/bin/python /opt/camera-manager/camera_manager.py --config /opt/camera-manager/config.json
 Restart=on-failure
 RestartSec=5
+# Stop: only signal Python, so FFmpeg keeps running until the finalization queue is drained.
+KillMode=mixed
+TimeoutStopSec=3600
 NoNewPrivileges=true
 
 [Install]

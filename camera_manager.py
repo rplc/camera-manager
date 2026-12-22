@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import array
-import collections
 import json
 import logging
 import os
@@ -17,6 +15,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -24,6 +23,9 @@ try:
     import paho.mqtt.client as mqtt
 except ImportError as exc:
     raise SystemExit("Missing paho-mqtt. Install with: pip install 'paho-mqtt>=1.6,<3'") from exc
+
+from audio_detect import create_detector
+from finalizer import FinalizationQueue, concat_ts_segments
 
 
 def utc_now():
@@ -136,11 +138,22 @@ class Telegram:
             return False
 
 
+@dataclass
+class RecordSession:
+    folder: Path
+    start: float
+    stop: float | None = None
+    copied: dict = field(default_factory=dict)
+    stop_event: threading.Event = field(default_factory=threading.Event)
+    thread: threading.Thread | None = None
+
+
 class CameraPipeline:
     """One FFmpeg input per camera. HLS segments and PCM audio share that input."""
-    def __init__(self, camera, cfg, telegram, mqtt_client=None):
+    def __init__(self, camera, cfg, telegram, finalizer, mqtt_client=None):
         self.camera, self.cfg, self.telegram = camera, cfg, telegram
         self.mqtt_client = mqtt_client
+        self.finalizer = finalizer
         self.runtime, self.storage = cfg["runtime"], cfg["storage"]
         self.camera_id = camera["id"]
         self.directory = Path(self.storage.get("ring_buffer_dir", "/dev/shm/camera-ring")) / self.camera_id
@@ -148,24 +161,22 @@ class CameraPipeline:
         self.proc = None
         self.stderr_thread = None
         self.audio_thread = None
-        self.stop_event = threading.Event()
         self.lock = threading.RLock()
         self.keep_lock = threading.RLock()
-        self.keep_active = False
+        self.keep_collecting = False  # a KEEP worker is still gathering segments and can be extended
         self.keep_until = None
-        self.keep_cancel = threading.Event()
-        self.keep_thread = None
+        self.keep_threads = []
+        self.shutting_down = threading.Event()
+        self.shutdown_requested_at = None
         self.recording = False
         self.record_finalizing = False
+        self.record_session = None
         self.audio_enabled = False
-        self.record_start = None
-        self.record_stop = None
-        self.record_dir = None
-        self.record_copied = {}
-        self.record_thread = None
+        self.audio_reset = threading.Event()
         self.last_state = "buffering"
-        self.audio_baseline = collections.deque(maxlen=max(10, int(cfg.get("audio", {}).get("baseline_seconds", 60))))
-        self.last_audio_alert = 0.0
+        audio_cfg = cfg.get("audio", {})
+        self.detector = create_detector(audio_cfg) if audio_cfg.get("enabled", False) else None
+        self.last_audio_alert = float("-inf")
 
     def publish(self, client, state, message="", component="camera"):
         self.last_state = state
@@ -203,12 +214,11 @@ class CameraPipeline:
                     "-hls_time", str(seg), "-hls_list_size", str(count), "-hls_delete_threshold", str(delete),
                     "-hls_flags", "delete_segments+append_list+omit_endlist+program_date_time+independent_segments",
                     "-hls_segment_filename", str(self.directory / "segment_%09d.ts"), str(self.playlist),
-                    "-map", "0:a:0", "-vn", "-ac", "1", "-ar", str(int(self.cfg.get("audio", {}).get("sample_rate", 8000))),
+                    "-map", "0:a:0", "-vn", "-ac", "1", "-ar", str(self.detector.sample_rate if self.detector else 8000),
                     "-f", "s16le", "pipe:1"]
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             log_path = self.directory / f"ffmpeg_{stamp}_{os.getpid()}.log"
-            self.stop_event.clear()
-            self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, start_new_session=True)
             def drain_stderr(proc=self.proc, path=log_path):
                 with path.open("a", encoding="utf-8") as out:
                     for raw in iter(proc.stderr.readline, b""):
@@ -220,59 +230,69 @@ class CameraPipeline:
             logging.info("[%s] started single RTSP input (one FFmpeg process; diagnostics %s)", self.camera_id, log_path)
 
     def _audio_loop(self, proc):
-        audio_cfg = self.cfg.get("audio", {})
-        rate = int(audio_cfg.get("sample_rate", 8000)); window = max(.25, float(audio_cfg.get("analysis_window_seconds", 1)))
-        needed = int(rate * window) * 2
-        while proc.poll() is None:
-            chunks = []
-            remaining = needed
-            while remaining:
-                chunk = proc.stdout.read(remaining)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                remaining -= len(chunk)
-            if not chunks:
+        """Drain FFmpeg's PCM pipe. Must never block: a full pipe stalls the whole stream."""
+        detector = self.detector
+        if detector: detector.reset()
+        needed = detector.hop_samples * 2 if detector else 16000
+        pending = bytearray()
+        while True:
+            chunk = proc.stdout.read(needed - len(pending))
+            if not chunk:
                 break
-            if remaining:
-                break
-            raw = b"".join(chunks)
-            enabled = bool(audio_cfg.get("enabled", False) and self.audio_enabled)
-            if not enabled:
+            pending += chunk
+            if len(pending) < needed:
                 continue
-            values = array.array("h"); values.frombytes(raw)
-            if os.sys.byteorder != "little": values.byteswap()
-            if not values: continue
-            rms = (sum(v*v for v in values) / len(values)) ** .5
-            baseline_values = sorted(self.audio_baseline)
-            baseline = baseline_values[len(baseline_values)//2] if baseline_values else 0
-            threshold = max(float(audio_cfg.get("minimum_rms", 1800)), baseline * float(audio_cfg.get("spike_multiplier", 3)))
-            spike = len(self.audio_baseline) >= 5 and rms >= threshold
-            if not spike: self.audio_baseline.append(rms)
-            now = time.monotonic()
-            if audio_cfg.get("debug", False) and self.mqtt_client is not None:
-                topic = f"{self.cfg['mqtt'].get('topic_prefix', 'cameras').strip('/')}/{self.camera_id}/audio/debug"
-                debug_payload = {"camera": self.camera_id, "origin": "camera-manager", "component": "audio",
-                                 "state": "debug", "rms": round(rms, 1), "baseline": round(baseline, 1),
-                                 "threshold": round(threshold, 1), "spike": bool(spike), "timestamp": utc_now()}
-                try: self.mqtt_client.publish(topic, json.dumps(debug_payload), qos=0, retain=False)
-                except Exception: logging.debug("[%s] audio debug MQTT publish failed", self.camera_id)
-            if spike and now - self.last_audio_alert >= float(audio_cfg.get("cooldown_seconds", 120)):
-                self.last_audio_alert = now
-                local_time = datetime.now().astimezone().strftime("%d.%m.%Y %H:%M")
-                msg = (f"🔊 Noise spike detected\nKamera: {self.camera_id}\nRMS: {rms:.0f}; Schwellwert: {threshold:.0f}\n"
-                       f"Zeit: {local_time}")
-                if audio_cfg.get("telegram_enabled", True):
-                    image_url = self.camera.get("screenshot_url", "")
-                    try:
-                        if image_url:
-                            image = fetch_screenshot(image_url, float(self.runtime.get("screenshot_timeout_seconds", 8)))
-                            if not self.telegram.send_photo(image, msg): self.telegram.send(msg + "\n(Screenshot konnte nicht gesendet werden.)")
-                        else: self.telegram.send(msg)
-                    except Exception as exc:
-                        logging.warning("[%s] screenshot retrieval failed (%s)", self.camera_id, type(exc).__name__)
-                        self.telegram.send(msg + "\n(Screenshot nicht verfügbar.)")
-                logging.info("[%s] audio spike rms=%.0f threshold=%.0f", self.camera_id, rms, threshold)
+            raw = bytes(pending); pending.clear()
+            if not detector or not self.audio_enabled:
+                continue
+            try:
+                if self.audio_reset.is_set():
+                    self.audio_reset.clear(); detector.reset()
+                result = detector.process(raw)
+                if result: self._handle_audio_result(result)
+            except Exception:
+                logging.exception("[%s] audio analysis failed", self.camera_id)
+
+    def _handle_audio_result(self, result):
+        audio_cfg = self.cfg.get("audio", {})
+        if audio_cfg.get("debug", False) and self.mqtt_client is not None:
+            topic = f"{self.cfg['mqtt'].get('topic_prefix', 'cameras').strip('/')}/{self.camera_id}/audio/debug"
+            payload = {"camera": self.camera_id, "origin": "camera-manager", "component": "audio",
+                       "state": "debug", "detector": self.detector.name, "spike": bool(result["hit"]),
+                       "timestamp": utc_now()}
+            for key, digits in (("rms", 1), ("baseline", 1), ("threshold", 2), ("score", 2)):
+                if result[key] is not None: payload[key] = round(result[key], digits)
+            if result["label"]: payload["label"] = result["label"]
+            try: self.mqtt_client.publish(topic, json.dumps(payload), qos=0, retain=False)
+            except Exception: logging.debug("[%s] audio debug MQTT publish failed", self.camera_id)
+        now = time.monotonic()
+        if not result["hit"] or now - self.last_audio_alert < float(audio_cfg.get("cooldown_seconds", 120)):
+            return
+        self.last_audio_alert = now
+        if result["score"] is None:
+            title = "🔊 Noise spike detected"
+            detail = f"RMS: {result['rms']:.0f}; Schwellwert: {result['threshold']:.0f}"
+        else:
+            title = "🐕 Hundegebell erkannt"
+            detail = f"Klasse: {result['label']}; Score: {result['score']:.2f} (Schwelle {result['threshold']:.2f})"
+        local_time = datetime.now().astimezone().strftime("%d.%m.%Y %H:%M")
+        msg = f"{title}\nKamera: {self.camera_id}\n{detail}\nZeit: {local_time}"
+        logging.info("[%s] audio event: %s", self.camera_id, detail)
+        if audio_cfg.get("telegram_enabled", True):
+            # Screenshot and Telegram can take many seconds; keep them off the audio thread.
+            threading.Thread(target=self._send_audio_alert, args=(msg,), daemon=True,
+                             name=f"alert-{self.camera_id}").start()
+
+    def _send_audio_alert(self, msg):
+        image_url = self.camera.get("screenshot_url", "")
+        try:
+            if image_url:
+                image = fetch_screenshot(image_url, float(self.runtime.get("screenshot_timeout_seconds", 8)))
+                if not self.telegram.send_photo(image, msg): self.telegram.send(msg + "\n(Screenshot konnte nicht gesendet werden.)")
+            else: self.telegram.send(msg)
+        except Exception as exc:
+            logging.warning("[%s] screenshot retrieval failed (%s)", self.camera_id, type(exc).__name__)
+            self.telegram.send(msg + "\n(Screenshot nicht verfügbar.)")
 
     def _playlist_entries(self):
         try: lines = self.playlist.read_text(errors="replace").splitlines()
@@ -294,183 +314,210 @@ class CameraPipeline:
     @staticmethod
     def _copy_segment(source, destination):
         if destination.exists(): return True
+        partial = destination.with_name(destination.name + ".part")
         try:
             # RECORD's segments_ts directory is created lazily; KEEP uses its
             # staging directory. Ensure the parent exists for both paths.
             destination.parent.mkdir(parents=True, exist_ok=True)
-            with source.open("rb") as src, destination.open("xb") as dst: shutil.copyfileobj(src,dst,1024*1024)
+            with source.open("rb") as src, partial.open("wb") as dst: shutil.copyfileobj(src,dst,1024*1024)
+            os.replace(partial, destination)  # a half-copied segment never gets the final name
             return True
-        except FileNotFoundError: return False
-        except FileExistsError: return True
+        except OSError as exc:
+            if not isinstance(exc, FileNotFoundError):
+                logging.warning("cannot copy segment %s: %s", source.name, exc)
+            try: partial.unlink(missing_ok=True)
+            except OSError: pass
+            return False
 
-    def _record_copy_loop(self, stop_event):
-        while not stop_event.is_set():
-            with self.lock:
-                start, directory = self.record_start, self.record_dir
-            if start is not None and directory:
-                for ts,dur,src in self._playlist_entries():
-                    if ts + dur <= start: continue
-                    dest=directory/"segments_ts"/f"segment_{int(ts*1000)}.ts"
-                    if self._copy_segment(src,dest): self.record_copied[src.name]=(ts,dur,dest)
-            stop_event.wait(.35)
+    @staticmethod
+    def _segment_key(source):
+        # FFmpeg restarts numbering after a reconnect, so the file name alone is not unique.
+        try: return source.name, source.stat().st_mtime_ns
+        except OSError: return None
+
+    def _copy_record_segments(self, session):
+        for ts,dur,src in self._playlist_entries():
+            if ts+dur <= session.start or (session.stop is not None and ts >= session.stop): continue
+            key=self._segment_key(src)
+            if key is None or key in session.copied: continue
+            dest=session.folder/"segments_ts"/f"segment_{int(ts*1000)}.ts"
+            if self._copy_segment(src,dest): session.copied[key]=(ts,dur,dest)
+
+    def _record_copy_loop(self, session):
+        while not session.stop_event.is_set():
+            try: self._copy_record_segments(session)
+            except Exception: logging.exception("[%s] segment copy failed", self.camera_id)
+            session.stop_event.wait(.35)
 
     def start_recording(self, client):
         with self.lock:
-            if self.recording or self.record_finalizing:
-                self.publish(client,"recording","Recording already active or being finalized","recording"); return
+            if self.shutting_down.is_set():
+                self.publish(client,"error","Service is shutting down","recording"); return
+            if self.record_finalizing:
+                self.publish(client,"finalizing","Previous recording is still being finalized","recording"); return
+            if self.recording:
+                self.publish(client,"recording","Recording already active","recording"); return
             root=Path(self.storage["network_root_path"])/"recordings"/self.camera_id
             stamp=datetime.now().strftime("%Y%m%d_%H%M%S"); folder=root/stamp
             folder.mkdir(parents=True,exist_ok=False)
             (folder/"SESSION_STARTED").write_text(utc_now()+"\n")
-            self.record_dir=folder; self.record_start=time.time(); self.record_stop=None
-            self.record_copied={}; self.recording=True
-            self._record_stop_event=threading.Event()
-            self.record_thread=threading.Thread(target=self._record_copy_loop,args=(self._record_stop_event,),daemon=True,name=f"record-copy-{self.camera_id}")
-            self.record_thread.start()
+            session=RecordSession(folder, time.time())
+            session.thread=threading.Thread(target=self._record_copy_loop,args=(session,),daemon=True,name=f"record-copy-{self.camera_id}")
+            self.record_session=session; self.recording=True
+            session.thread.start()
         logging.info("[%s] RECORD started (directory=%s)", self.camera_id, folder)
         self.publish(client,"recording",f"Recording from shared ring buffer; session {stamp}","recording")
 
     def stop_recording(self, client, reason="MQTT STOP"):
+        """Mark the session as ended and hand it to the finalizer; returns immediately."""
         with self.lock:
             if not self.recording:
-                self.publish(client,"idle","Not recording","recording"); return
-            self.record_stop=time.time(); self.recording=False; self.record_finalizing=True
-            stop_event=self._record_stop_event; thread=self.record_thread
-            record_dir=self.record_dir
-        logging.info("[%s] RECORD stop requested (%s; copied_so_far=%d)", self.camera_id,
-                     reason, len(self.record_copied))
-        # Wait until the segment containing STOP is complete and appears in playlist.
-        deadline=time.monotonic()+max(20,int(self.storage.get("ring_segment_seconds",15))+10)
-        while time.monotonic()<deadline:
-            entries=self._playlist_entries()
-            if any(a <= self.record_stop < a+d for a,d,_ in entries): break
+                if self.record_finalizing: self.publish(client,"finalizing","Recording is being finalized","recording")
+                else: self.publish(client,"idle","Not recording","recording")
+                return
+            session=self.record_session
+            session.stop=time.time(); self.recording=False; self.record_finalizing=True
+            # Publish before queueing so "finalizing" can never overtake the final state.
+            self.publish(client,"finalizing",reason,"recording")
+        logging.info("[%s] RECORD stop requested (%s; copied_so_far=%d)", self.camera_id, reason, len(session.copied))
+        self.finalizer.submit(f"RECORD {self.camera_id}/{session.folder.name}",
+                              lambda: self._finalize_recording(client, session, reason))
+
+    def _stream_alive(self):
+        proc=self.proc
+        return proc is not None and proc.poll() is None
+
+    def _segment_wait_seconds(self):
+        return max(20,int(self.storage.get("ring_segment_seconds",15))+10)
+
+    def _wait_for_stop_segment(self, session):
+        deadline=session.stop+self._segment_wait_seconds()
+        while time.time()<deadline and self._stream_alive():
+            if any(ts+dur > session.stop for ts,dur,_ in list(session.copied.values())): return
+            if any(ts+dur > session.stop for ts,dur,_ in self._playlist_entries()): return
             time.sleep(.35)
-        stop_event.set()
-        if thread: thread.join(timeout=5)
-        # One final sweep captures the just-completed segment.
-        for ts,dur,src in self._playlist_entries():
-            if ts+dur <= self.record_start or ts >= self.record_stop: continue
-            dest=self.record_dir/"segments_ts"/f"segment_{int(ts*1000)}.ts"
-            if self._copy_segment(src,dest): self.record_copied[src.name]=(ts,dur,dest)
+
+    def _finalize_recording(self, client, session, reason):
+        """Runs on the finalization worker."""
+        state, message = "error", "Recording finalization failed"
         try:
-            if not self.record_copied:
-                entries = self._playlist_entries()
-                if entries:
-                    logging.error("[%s] RECORD has no copied segments; playlist range=%s .. %s, requested=%s .. %s",
-                                  self.camera_id,
-                                  datetime.fromtimestamp(min(x[0] for x in entries)).astimezone().isoformat(timespec="seconds"),
-                                  datetime.fromtimestamp(max(x[0]+x[1] for x in entries)).astimezone().isoformat(timespec="seconds"),
-                                  datetime.fromtimestamp(self.record_start).astimezone().isoformat(timespec="seconds"),
-                                  datetime.fromtimestamp(self.record_stop).astimezone().isoformat(timespec="seconds"))
-                else:
-                    logging.error("[%s] RECORD has no copied segments and HLS playlist is empty/unavailable (%s)",
-                                  self.camera_id, self.playlist)
-            self._finalize_recording()
-            (record_dir/"SESSION_STOPPED").write_text(utc_now()+"\n")
-            self.publish(client,"idle",reason,"recording")
+            self._wait_for_stop_segment(session)
+            session.stop_event.set()
+            while session.thread.is_alive():
+                session.thread.join(timeout=10)
+                if session.thread.is_alive(): logging.warning("[%s] still waiting for segment copy (slow NAS?)", self.camera_id)
+            self._copy_record_segments(session)  # final pass over the playlist
+            if not session.copied:
+                logging.error("[%s] RECORD has no copied segments (playlist %s, %d entries)",
+                              self.camera_id, self.playlist, len(self._playlist_entries()))
+            concat_ts_segments(self.runtime.get("ffmpeg_path", "/usr/bin/ffmpeg"), list(session.copied.values()),
+                               session.folder/"recording.mp4", session.folder/"recording_concat.txt",
+                               float(self.runtime.get("recording_finalize_timeout_seconds", 900)))
+            (session.folder/"SESSION_STOPPED").write_text(utc_now()+"\n")
+            shutil.rmtree(session.folder/"segments_ts", ignore_errors=True)
+            state, message = "idle", reason
         except Exception as exc:
-            logging.exception("[%s] recording finalization failed",self.camera_id); self.publish(client,"error",str(exc),"recording")
+            message=str(exc); logging.exception("[%s] recording finalization failed; TS segments kept in %s", self.camera_id, session.folder)
         finally:
+            session.stop_event.set()
             with self.lock:
-                self.record_dir=None; self.record_start=None; self.record_stop=None; self.record_thread=None
-                self.record_finalizing=False
-
-    def _concat_ts_segments(self, segments, output, timeout=180):
-        ordered = sorted(segments, key=lambda item: item[0])
-        if not ordered:
-            raise RuntimeError("No completed ring-buffer segments were captured")
-        output.parent.mkdir(parents=True, exist_ok=True)
-        concat_file = output.parent / (output.stem + "_concat.txt")
-        with concat_file.open("w", encoding="utf-8") as handle:
-            for _, _, path in ordered:
-                escaped = str(path.resolve()).replace("'", "'\\''")
-                handle.write(f"file '{escaped}'\n")
-        command = [self.runtime.get("ffmpeg_path", "/usr/bin/ffmpeg"),
-                   "-nostdin", "-hide_banner", "-loglevel", "warning", "-fflags", "+genpts",
-                   "-f", "concat", "-safe", "0", "-i", str(concat_file),
-                   "-map", "0", "-c", "copy", "-movflags", "+faststart", str(output)]
-        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE, timeout=timeout)
-        concat_file.unlink(missing_ok=True)
-        if result.returncode:
-            raise RuntimeError("FFmpeg concat/remux failed: " + result.stderr.decode(errors="replace")[-900:])
-        return ordered
-
-    def _finalize_recording(self):
-        ts_dir = self.record_dir / "segments_ts"
-        output = self.record_dir / "recording.mp4"
-        self._concat_ts_segments(list(self.record_copied.values()), output,
-                                 float(self.runtime.get("recording_finalize_timeout_seconds", 300)))
-        shutil.rmtree(ts_dir, ignore_errors=True)
+                self.record_session=None; self.record_finalizing=False
+                self.publish(client,state,message,"recording")
 
     def start_audio(self, client):
         if not self.cfg.get("audio", {}).get("enabled", False):
             self.publish(client, "error", "Audio analysis is disabled globally (audio.enabled=false)", "audio")
             return
+        self.audio_reset.set()
         self.audio_enabled = True
-        self.audio_baseline.clear()
         logging.info("[%s] AUDIO analysis started", self.camera_id)
         self.publish(client, "analyzing", "Live audio spike analysis enabled", "audio")
 
     def stop_audio(self, client):
         self.audio_enabled = False
-        self.audio_baseline.clear()
         logging.info("[%s] AUDIO analysis stopped", self.camera_id)
         self.publish(client, "idle", "Live audio spike analysis disabled", "audio")
 
     def request_keep(self, client):
         now=datetime.now(timezone.utc); pre=max(0,int(self.storage.get("keep_pre_seconds",300))); post=max(1,int(self.storage.get("keep_post_seconds",300)))
         with self.keep_lock:
-            if self.keep_active:
+            if self.shutting_down.is_set():
+                self.publish(client,"error","Service is shutting down","keep"); return
+            if self.keep_collecting:
                 self.keep_until=max(self.keep_until or 0,time.time()+post)
                 self.publish(client,"keeping","Existing KEEP capture extended","keep"); return
-            self.keep_active=True; self.keep_until=time.time()+post; self.keep_cancel.clear()
-            self.keep_thread=threading.Thread(target=self._keep_worker,args=(client,now.timestamp(),pre),daemon=True,name=f"keep-{self.camera_id}")
-            self.keep_thread.start()
-        self.publish(client,"keeping",f"Saving {pre}s pre-roll and {post}s post-roll","keep")
+            self.keep_collecting=True; self.keep_until=time.time()+post
+            self.keep_threads=[t for t in self.keep_threads if t.is_alive()]
+            thread=threading.Thread(target=self._keep_worker,args=(client,now.timestamp(),pre),daemon=True,name=f"keep-{self.camera_id}")
+            self.keep_threads.append(thread)
+            self.publish(client,"keeping",f"Saving {pre}s pre-roll and {post}s post-roll","keep")
+            thread.start()
 
     def _keep_worker(self,client,trigger_ts,pre):
         stamp=datetime.fromtimestamp(trigger_ts).strftime("%Y%m%d_%H%M%S")
         staging=Path(self.storage["network_root_path"])/"recordings"/".keep-staging"/f"{self.camera_id}_{stamp}"
-        copied={}; start=trigger_ts-pre
+        copied={}; start=trigger_ts-pre; collecting=True; shutdown_deadline=None
         try:
             staging.mkdir(parents=True,exist_ok=False)
             hard= time.monotonic()+max(180,int(self.runtime.get("reconnect_max_seconds",60))*2+int(self.storage.get("keep_post_seconds",300)))
-            while not self.keep_cancel.is_set():
-                with self.keep_lock: target=self.keep_until or trigger_ts+int(self.storage.get("keep_post_seconds",300))
+            while collecting:
+                with self.keep_lock: target=self.keep_until
+                if self.shutting_down.is_set():
+                    target=min(target,self.shutdown_requested_at)
+                    if shutdown_deadline is None: shutdown_deadline=time.monotonic()+self._segment_wait_seconds()
                 max_end=0
                 for ts,dur,src in self._playlist_entries():
                     max_end=max(max_end,ts+dur)
-                    if ts+dur<=start or ts>=target or src.name in copied: continue
+                    if ts+dur<=start or ts>=target: continue
+                    key=self._segment_key(src)
+                    if key is None or key in copied: continue
                     dest=staging/f"{len(copied):05d}_{src.name}"
-                    if self._copy_segment(src,dest): copied[src.name]=(ts,dur,dest)
-                if time.time()>=target and max_end>=target: break
-                if time.monotonic()>hard:
-                    logging.warning("[%s] KEEP wait timeout; finalizing available segments",self.camera_id); break
-                self.keep_cancel.wait(.5)
-            if self.keep_cancel.is_set(): shutil.rmtree(staging,ignore_errors=True); self.publish(client,"cancelled","KEEP cancelled during shutdown","keep"); return
+                    if self._copy_segment(src,dest): copied[key]=(ts,dur,dest)
+                done = time.time()>=target and max_end>=target
+                if shutdown_deadline is not None and (not self._stream_alive() or time.monotonic()>=shutdown_deadline):
+                    done=True
+                elif time.monotonic()>hard:
+                    logging.warning("[%s] KEEP wait timeout; finalizing available segments",self.camera_id); done=True
+                with self.keep_lock:
+                    # A KEEP that arrived during this pass extends the capture instead of being lost.
+                    if done and (self.shutting_down.is_set() or time.monotonic()>hard or self.keep_until<=time.time()):
+                        self.keep_collecting=False; collecting=False
+                if collecting: time.sleep(.5)
             output_dir=Path(self.storage["network_root_path"])/"highlights"/self.camera_id
-            output_dir.mkdir(parents=True,exist_ok=True); output=output_dir/f"keep_{self.camera_id}_{stamp}.mp4"
-            ordered=self._concat_ts_segments(list(copied.values()),output,
-                                             float(self.runtime.get("keep_finalize_timeout_seconds",180)))
+            output=output_dir/f"keep_{self.camera_id}_{stamp}.mp4"
+            self.publish(client,"finalizing","KEEP waiting for finalization","keep")
+            ordered=self.finalizer.submit(f"KEEP {self.camera_id}/{stamp}", lambda: concat_ts_segments(
+                self.runtime.get("ffmpeg_path", "/usr/bin/ffmpeg"), list(copied.values()), output,
+                staging/"concat.txt", float(self.runtime.get("keep_finalize_timeout_seconds",180)))).result()
+            shutil.rmtree(staging,ignore_errors=True)
             url=network_url_for_path(output,self.cfg); self.publish(client,"finished",f"{output}; {len(ordered)} TS segments", "keep")
             self.telegram.send(f"🎬 KEEP-Video gespeichert\nKamera: {self.camera_id}\nVideo: {output.name}\n{url or output}")
             logging.info("[%s] KEEP saved: %s",self.camera_id,output)
         except Exception as exc:
-            logging.exception("[%s] KEEP failed",self.camera_id); self.publish(client,"error",str(exc),"keep")
+            logging.exception("[%s] KEEP failed; staging files kept in %s",self.camera_id,staging); self.publish(client,"error",str(exc),"keep")
         finally:
-            shutil.rmtree(staging,ignore_errors=True)
-            with self.keep_lock: self.keep_active=False; self.keep_until=None
+            if collecting:
+                with self.keep_lock: self.keep_collecting=False
 
     def busy(self):
         with self.lock: recording=self.recording or self.record_finalizing
-        with self.keep_lock: keeping=self.keep_active
+        with self.keep_lock: keeping=any(t.is_alive() for t in self.keep_threads)
         return recording or keeping
 
+    def begin_shutdown(self, client):
+        """Queue the running RECORD and tell KEEP workers to wrap up; the stream keeps running."""
+        with self.keep_lock:
+            self.shutdown_requested_at=time.time(); self.shutting_down.set()
+        self.audio_enabled=False
+        if self.recording: self.stop_recording(client,"Service shutdown")
+
+    def wait_for_keep(self):
+        with self.keep_lock: threads=list(self.keep_threads)
+        for thread in threads: thread.join()
+
     def stop_stream(self):
-        self.keep_cancel.set()
         with self.lock:
-            self.stop_event.set(); proc=self.proc; self.proc=None
+            proc=self.proc; self.proc=None
         if proc and proc.poll() is None:
             proc.send_signal(signal.SIGINT)
             try: proc.wait(timeout=10)
@@ -480,15 +527,15 @@ class CameraPipeline:
                 except subprocess.TimeoutExpired: proc.kill(); proc.wait(timeout=3)
         if self.audio_thread and self.audio_thread.is_alive(): self.audio_thread.join(timeout=3)
         if self.stderr_thread and self.stderr_thread.is_alive(): self.stderr_thread.join(timeout=3)
-        if self.keep_thread and self.keep_thread.is_alive(): self.keep_thread.join(timeout=5)
 
     def status(self,client):
         alive=self.proc is not None and self.proc.poll() is None
         self.publish(client, "buffering" if alive else "error",
                      "Single RTSP stream running" if alive else "RTSP stream not running", "camera")
-        rec_active = self.recording or self.record_finalizing
-        self.publish(client, "recording" if rec_active else "idle",
-                     "Recording active or being finalized" if rec_active else "Not recording", "recording")
+        with self.lock:
+            if self.record_finalizing: self.publish(client, "finalizing", "Recording is being finalized", "recording")
+            elif self.recording: self.publish(client, "recording", "Recording active", "recording")
+            else: self.publish(client, "idle", "Not recording", "recording")
         self.publish(client, "analyzing" if self.audio_enabled else "idle",
                      "Live audio spike analysis enabled" if self.audio_enabled else "Live audio spike analysis disabled", "audio")
 
@@ -500,7 +547,7 @@ def main():
     root=Path(cfg["storage"]["network_root_path"])
     for p in (root/"recordings",root/"highlights",root/"recordings"/".keep-staging"): p.mkdir(parents=True,exist_ok=True)
     Path(cfg["storage"]["database_path"]).parent.mkdir(parents=True,exist_ok=True)
-    telegram=Telegram(cfg.get("telegram",{})); cameras={}; camera_lock=threading.RLock(); config_queue=queue.Queue(); command_queue=queue.Queue(); desired=None; deferred=set()
+    telegram=Telegram(cfg.get("telegram",{})); finalizer=FinalizationQueue(); cameras={}; camera_lock=threading.RLock(); config_queue=queue.Queue(); command_queue=queue.Queue(); desired=None; deferred=set()
     subscribed_topics=set(); subscription_lock=threading.Lock(); recent_commands={}; recent_commands_lock=threading.Lock()
     retry_at={}; retry_count={}; stop_all=threading.Event(); m=cfg["mqtt"]; prefix=m.get("topic_prefix","cameras").strip("/"); config_topic=m.get("camera_config_topic",f"{prefix}/config").strip("/")
     try: client=mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,client_id=m.get("client_id","camera-manager"))
@@ -570,22 +617,31 @@ def main():
     command_thread=threading.Thread(target=command_worker,daemon=True,name="mqtt-command-worker")
     command_thread.start()
 
-    def shutdown(*_):
-        if stop_all.is_set(): return
+    def request_stop(*_):
+        stop_all.set()
+
+    def shutdown():
         stop_all.set(); logging.info("Shutting down Camera Manager")
-        for p in list(cameras.values()):
-            if p.recording: p.stop_recording(client,"Service shutdown")
-            p.stop_stream()
+        command_thread.join()
+        pipelines=list(cameras.values())
+        for p in pipelines:
+            try: p.begin_shutdown(client)
+            except Exception: logging.exception("[%s] shutdown preparation failed",p.camera_id)
+        for p in pipelines: p.wait_for_keep()
+        finalizer.close()  # drains every queued job while the ring buffers are still running
+        for p in pipelines: p.stop_stream()
+        time.sleep(1)  # let the MQTT thread send the final states
         try: client.disconnect()
         except Exception: pass
-    signal.signal(signal.SIGINT,shutdown); signal.signal(signal.SIGTERM,shutdown)
+    for name in ("SIGINT","SIGTERM","SIGHUP"):
+        if hasattr(signal,name): signal.signal(getattr(signal,name),request_stop)
 
     def reconcile():
         nonlocal desired
         if desired is None: return
         for cid,new in desired.items():
             if cid not in cameras:
-                p=CameraPipeline(new,cfg,telegram,client); cameras[cid]=p; retry_at[cid]=0; retry_count[cid]=0
+                p=CameraPipeline(new,cfg,telegram,finalizer,client); cameras[cid]=p; retry_at[cid]=0; retry_count[cid]=0
                 topic=f"{prefix}/{cid}"
                 with subscription_lock:
                     if topic not in subscribed_topics:
@@ -600,7 +656,7 @@ def main():
                     if cid not in deferred: logging.info("[%s] video URL change deferred until RECORD/KEEP ends",cid); deferred.add(cid)
                     continue
                 if video_changed:
-                    p.stop_stream(); p.camera=new; p.audio_baseline.clear(); p.start_stream()
+                    p.stop_stream(); p.camera=new; p.start_stream()
                     retry_count[cid]=0; retry_at[cid]=0
                     p.publish(client,"buffering","RTSP video URL changed; shared stream restarted")
                 else:

@@ -1,0 +1,2 @@
+# optional: dog bark detection (audio.detector = "yamnet")
+ai-edge-litert

@@ -9,13 +9,13 @@ Camera -- one RTSP/ch0 connection --> one FFmpeg process
                                       |-- HLS-TS segments in /dev/shm (ring buffer)
                                       └-- PCM audio via stdout --> Python audio analysis
 
-Ring buffer segments --> RECORD: save to NAS during recording --> MP4 segments
+Ring buffer segments --> RECORD: save to NAS during recording --> one MP4
                      --> KEEP: save -5 min to +5 min --> one MP4 clip
 
 Screenshot: separate HTTP GET request to screenshot_url (no additional video stream)
 ```
 
-- `RECORD` does not start an additional FFmpeg process or open another camera connection. Completed ring buffer segments are copied to the NAS during recording. When STOP is received, each segment is remuxed individually into an MP4 container without re-encoding. The resulting session contains `segment_*.mp4` files as well as `SESSION_STARTED`/`SESSION_STOPPED` markers and remains compatible with `analyze_highlights.py`.
+- `RECORD` does not start an additional FFmpeg process or open another camera connection. Completed ring buffer segments are copied to the NAS during recording. STOP returns immediately; the session is then finalized in the background into `recording.mp4` without re-encoding. The resulting session contains `recording.mp4` and the `SESSION_STARTED`/`SESSION_STOPPED` markers and remains compatible with `analyze_highlights.py`.
 - `KEEP` copies segments from the RAM ring buffer, including the pre- and post-roll, and combines them into a single MP4 file.
 - The ring buffer is stored exclusively under `storage.ring_buffer_dir` (default: `/dev/shm/camera-ring`). `ring_list_size` and `ring_segment_seconds` determine the buffer duration. With 48 segments of approximately 15 seconds each, the buffer holds around 12 minutes.
 - Audio analysis reads PCM data from the same FFmpeg process. It is disabled by default after startup and can be enabled or disabled individually for each camera using `start_audio`/`stop_audio`. Even when audio analysis is disabled, the PCM output is continuously drained internally to prevent FFmpeg from blocking on a full pipe. `audio.enabled` is an additional global enable switch; `audio.debug` publishes diagnostic values when analysis is enabled.
@@ -23,9 +23,36 @@ Screenshot: separate HTTP GET request to screenshot_url (no additional video str
 
 **Note on segment boundaries:** RECORD and KEEP operate on completed HLS segments. Therefore, start and end times may be shifted by approximately one segment duration. With `ring_segment_seconds: 15`, deviations of up to approximately 15 seconds are to be expected. The actual segment duration also depends on the camera's keyframes.
 
+## Finalization
+
+RECORD and KEEP share one queue with a single worker, so only one FFmpeg concat runs at a time and MQTT commands are never blocked. Output is written to `*.tmp.mp4`, checked, then atomically renamed. `SESSION_STOPPED` is written only after success. A camera cannot start a new RECORD while its previous one is finalizing.
+
+On shutdown, running RECORD/KEEP captures are closed and the queue is drained before the streams stop. This can take several minutes.
+
+If finalization fails, the TS segments and the concat list are kept (RECORD: the session folder; KEEP: `recordings/.keep-staging/`). Recover manually with:
+
+```bash
+ffmpeg -f concat -safe 0 -i recording_concat.txt -map 0 -c copy recording.mp4
+touch SESSION_STOPPED   # RECORD only, so the analyzer picks the session up
+```
+
+## Dog bark detection
+
+`audio.detector: "yamnet"` classifies the sound (YAMNet, AudioSet) and only reacts to dog classes. Without the model or runtime the program falls back to `"level"` (loudness spikes) and logs a warning.
+
+```bash
+.venv/bin/pip install -r requirements-audio.txt
+mkdir -p models
+curl -fL -o models/yamnet.tflite https://storage.googleapis.com/mediapipe-models/audio_classifier/yamnet/float32/latest/yamnet.tflite
+```
+
+Tuning: set `audio.debug: true`, send `start_audio`, watch `cameras/<id>/audio/debug` (`score`, `label`). Raise `bark_threshold` if the radio triggers alarms, lower it if barks are missed. The YAMNet detector always uses 16 kHz and 0.975 s windows.
+
 ## Files
 
 - `camera_manager.py` – Main program
+- `finalizer.py` – Central finalization queue and safe MP4 creation
+- `audio_detect.py` – Bark / loudness detection, shared by manager and analyzer
 - `analyze_highlights.py` – Offline motion analysis of completed RECORD sessions
 - `config.example.json` – Example configuration (MQTT, storage, audio, Telegram, analysis)
 - `camera-manager.service.example` – systemd service example
@@ -201,7 +228,7 @@ Status messages have `origin: camera-manager` and contain `component`, `state`, 
 
 For `status` requests, the Manager publishes separate responses for `camera`, `recording`, and `audio`.
 
-Recording states are `recording`, `idle`, and `error` (there is no separate `starting` state). Audio uses `analyzing`, `idle`, and `error`.
+Recording states are `recording`, `finalizing`, `idle`, and `error` (there is no separate `starting` state). KEEP uses `keeping`, `finalizing`, `finished`, and `error`. Audio uses `analyzing`, `idle`, and `error`.
 
 The Manager ignores its own messages. Errors and the `buffering` state are published as retained messages. Commands are processed outside the MQTT receive thread; duplicate deliveries are additionally deduplicated for a short period.
 
