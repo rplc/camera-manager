@@ -36,18 +36,6 @@ ffmpeg -f concat -safe 0 -i recording_concat.txt -map 0 -c copy recording.mp4
 touch SESSION_STOPPED   # RECORD only, so the analyzer picks the session up
 ```
 
-## Dog bark detection
-
-`audio.detector: "yamnet"` classifies the sound (YAMNet, AudioSet) and only reacts to dog classes. Without the model or runtime the program falls back to `"level"` (loudness spikes) and logs a warning.
-
-```bash
-.venv/bin/pip install -r requirements-audio.txt
-mkdir -p models
-curl -fL -o models/yamnet.tflite https://storage.googleapis.com/mediapipe-models/audio_classifier/yamnet/float32/latest/yamnet.tflite
-```
-
-Tuning: set `audio.debug: true`, send `start_audio`, watch `cameras/<id>/audio/debug` (`score`, `label`). Raise `bark_threshold` if the radio triggers alarms, lower it if barks are missed. The YAMNet detector always uses 16 kHz and 0.975 s windows.
-
 ## Files
 
 - `camera_manager.py` – Main program
@@ -116,6 +104,18 @@ cp config.example.json config.json
 Edit `config.json`, paying particular attention to `mqtt.host`, credentials if required, `storage.network_root_path`, `storage.network_root_url`, and Telegram credentials.
 
 The NAS must be mounted before the service starts, and the service user must have write permissions there. For `storage.network_root_path`, using the disk-by-UUID path is recommended, e.g. `/srv/dev-disk-by-uuid-.../`.
+
+### Dog bark detection
+
+`audio.detector: "yamnet"` classifies the sound (YAMNet, AudioSet) and only reacts to dog classes. Without the model or runtime the program falls back to `"level"` (loudness spikes) and logs a warning.
+
+```bash
+.venv/bin/pip install -r requirements-audio.txt
+mkdir -p models
+curl -fL -o models/yamnet.tflite https://storage.googleapis.com/mediapipe-models/audio_classifier/yamnet/float32/latest/yamnet.tflite
+```
+
+Tuning: set `audio.debug: true`, send `start_audio`, watch `cameras/<id>/audio/debug` (`score`, `label`). Raise `bark_threshold` if the radio triggers alarms, lower it if barks are missed. The YAMNet detector always uses 16 kHz and 0.975 s windows.
 
 ### FFmpeg Version
 
