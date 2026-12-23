@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from fractions import Fraction
 import json
 import logging
 import os
@@ -309,6 +310,19 @@ def probe_video_format(path, cfg):
     return int(stream["width"]), int(stream["height"]), min(60.0, max(1.0, fps))
 
 
+def check_timeline(path, cfg, max_seconds):
+    """Reject files whose timeline is implausibly long (broken camera timestamps)."""
+    ffprobe = str(Path(cfg["runtime"].get("ffmpeg_path", "/usr/bin/ffmpeg")).with_name("ffprobe"))
+    result = subprocess.run(
+        [ffprobe, "-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "json", str(path)],
+        capture_output=True, text=True, timeout=60, check=True)
+    durations = {}
+    for stream in json.loads(result.stdout).get("streams", []):
+        durations[stream.get("codec_type")] = float(stream.get("duration") or 0)
+    if durations.get("video", 0) <= 0 or max(durations.values()) > max_seconds:
+        raise RuntimeError(f"Broken timeline in {path.name}: {durations}, allowed up to {max_seconds:.0f}s")
+
+
 def make_highlight(session_dir, segments, cfg, output_path):
     mcfg = cfg["highlight_video"]
     pre = float(mcfg.get("pre_roll_seconds", 8))
@@ -319,6 +333,8 @@ def make_highlight(session_dir, segments, cfg, output_path):
     ffmpeg = cfg["runtime"].get("ffmpeg_path", "/usr/bin/ffmpeg")
     tempdir = Path(tempfile.mkdtemp(prefix="highlight-", dir=str(session_dir)))
     output_parts = []
+    expected_seconds = 0.0
+    temporary = output_path.with_name(output_path.stem + ".tmp.mp4")
     try:
         clip_num = 0
         recording_offset = 0.0
@@ -328,6 +344,9 @@ def make_highlight(session_dir, segments, cfg, output_path):
                 # Must not count as "no motion": the source would be deleted after retention.
                 raise RuntimeError(f"Could not read duration for {segment}")
             width, height, fps = probe_video_format(segment, cfg)
+            # Exact fraction (e.g. 359/12): a rounded decimal gives clips a different
+            # time base than the title cards, which breaks the stream-copy concat.
+            rate = str(Fraction(fps).limit_denominator(1001))
             audio_start = session_start_time(session_dir)
             audio_spikes = detect_audio_spikes(segment, cfg, session_dir.parent.name, audio_start)
             motion_events = detect_motion_events(segment, cfg)
@@ -359,10 +378,10 @@ def make_highlight(session_dir, segments, cfg, output_path):
                     card_path = tempdir / f"card_{clip_num:04d}.mp4"
                     card_command = [
                         ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                        "-f", "lavfi", "-i", f"color=c=black:s={width}x{height}:r={fps:.6f}:d={card_seconds:.3f}",
+                        "-f", "lavfi", "-i", f"color=c=black:s={width}x{height}:r={rate}:d={card_seconds:.3f}",
                         "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
                         "-vf", f"drawtext=fontcolor=white:fontsize=h/18:x=(w-text_w)/2:y=(h-text_h)/2:textfile='{text_file.as_posix()}'",
-                        "-t", f"{card_seconds:.3f}", "-r", f"{fps:.6f}",
+                        "-t", f"{card_seconds:.3f}", "-r", rate, "-video_track_timescale", "90000",
                         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
                         "-shortest", str(card_path)
@@ -371,21 +390,26 @@ def make_highlight(session_dir, segments, cfg, output_path):
                                                  timeout=max(30, card_seconds * 5))
                     if card_result.returncode != 0 or not card_path.exists() or card_path.stat().st_size <= 1024:
                         raise RuntimeError(f"Failed to create highlight title card: {card_result.stderr[-1000:]}")
+                    check_timeline(card_path, cfg, card_seconds + 2)
                     output_parts.append(card_path)
+                    expected_seconds += card_seconds
 
                 clip_path = tempdir / f"clip_{clip_num:04d}.mp4"
                 command = [
                     ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
                     "-ss", f"{clip_start:.3f}", "-i", str(segment), "-t", f"{clip_duration:.3f}",
-                    "-map", "0:v:0", "-map", "0:a:0?", "-vf", f"fps={fps:.6f},format=yuv420p",
+                    "-map", "0:v:0", "-map", "0:a:0?", "-vf", f"fps={rate},setpts=N/(({rate})*TB),format=yuv420p",
+                    "-video_track_timescale", "90000",
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
                     "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
-                    "-af", "aresample=async=1:first_pts=0", "-movflags", "+faststart", str(clip_path)
+                    "-af", "aresample=async=1:first_pts=0,asetpts=N/SR/TB", "-movflags", "+faststart", str(clip_path)
                 ]
                 result = subprocess.run(command, capture_output=True, text=True,
                                         timeout=max(60, clip_duration * 5))
                 if result.returncode == 0 and clip_path.exists() and clip_path.stat().st_size > 1024:
+                    check_timeline(clip_path, cfg, clip_duration + 2)
                     output_parts.append(clip_path)
+                    expected_seconds += clip_duration
                     clip_num += 1
                 else:
                     raise RuntimeError(f"Failed to encode { '+'.join(sorted(sources)) } highlight clip from {segment}: {result.stderr[-1000:]}")
@@ -402,13 +426,16 @@ def make_highlight(session_dir, segments, cfg, output_path):
         command = [
             ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
             "-f", "concat", "-safe", "0", "-i", str(concat_file), "-c", "copy", "-movflags", "+faststart",
-            str(output_path)
+            str(temporary)
         ]
         result = subprocess.run(command, capture_output=True, text=True, timeout=900)
         if result.returncode != 0:
             raise RuntimeError(f"Failed to concatenate highlight timeline: {result.stderr[-1500:]}")
+        check_timeline(temporary, cfg, expected_seconds + len(output_parts) * 0.5 + 5)
+        os.replace(temporary, output_path)
         return output_path
     finally:
+        temporary.unlink(missing_ok=True)
         shutil.rmtree(tempdir, ignore_errors=True)
 
 
