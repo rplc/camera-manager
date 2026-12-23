@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import collections
 from fractions import Fraction
 import json
 import logging
@@ -21,6 +22,8 @@ import cv2
 import numpy as np
 
 from audio_detect import create_detector
+from finalizer import ffmpeg_tool
+from telegram_bot import camera_name
 
 
 def utc_now():
@@ -77,28 +80,36 @@ class Telegram:
     def __init__(self, cfg):
         self.cfg = cfg
 
-    def send(self, text):
+    def _call(self, method, **params):
         token = self.cfg.get("bot_token", "")
         chat_id = self.cfg.get("chat_id", "")
         if not token or token == "PUT_BOT_TOKEN_HERE" or not chat_id or chat_id == "PUT_CHAT_ID_HERE":
-            logging.warning("Telegram not configured; message not sent: %s", text)
-            return False
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        data = urllib.parse.urlencode({"chat_id": chat_id, "text": text, "disable_web_page_preview": "true"}).encode()
+            logging.warning("Telegram not configured; message not sent: %s", params.get("text"))
+            return None
+        data = urllib.parse.urlencode({"chat_id": chat_id, "disable_web_page_preview": "true", **params}).encode()
         try:
+            url = f"https://api.telegram.org/bot{token}/{method}"
             with urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=20) as response:
                 payload = json.loads(response.read().decode("utf-8"))
             if not payload.get("ok"):
                 logging.error("Telegram API rejected message: %s", payload)
-                return False
-            return True
-        except Exception:
-            logging.exception("Telegram send failed")
-            return False
+                return None
+            return payload.get("result") or {}
+        except Exception as exc:
+            logging.warning("Telegram %s failed (%s)", method, type(exc).__name__)
+            return None
+
+    def send(self, text):
+        """Return the message id, or None if sending failed."""
+        result = self._call("sendMessage", text=text)
+        return None if result is None else result.get("message_id", 0)
+
+    def edit(self, message_id, text):
+        return self._call("editMessageText", message_id=message_id, text=text) is not None
 
 
 def run_ffmpeg_decode(path, cfg, frame_callback):
-    ffmpeg = cfg["runtime"].get("ffmpeg_path", "/usr/bin/ffmpeg")
+    ffmpeg = ffmpeg_tool(cfg["runtime"], "ffmpeg")
     mcfg = cfg["highlight_video"]
     width = int(mcfg.get("width", 320))
     fps = float(mcfg.get("analysis_fps", 1))
@@ -182,8 +193,7 @@ def detect_motion_events(path, cfg):
 
 
 def ffprobe_duration(path, cfg):
-    ffmpeg_path = cfg["runtime"].get("ffmpeg_path", "/usr/bin/ffmpeg")
-    ffprobe_path = str(Path(ffmpeg_path).with_name("ffprobe"))
+    ffprobe_path = ffmpeg_tool(cfg["runtime"], "ffprobe")
 
     command = [
         ffprobe_path,
@@ -221,7 +231,7 @@ def detect_audio_spikes(path, cfg, camera_id, start_time=None):
     if not audio_cfg.get("enabled", True):
         return []
 
-    ffmpeg = cfg["runtime"].get("ffmpeg_path", "/usr/bin/ffmpeg")
+    ffmpeg = ffmpeg_tool(cfg["runtime"], "ffmpeg")
     detector = create_detector(audio_cfg)
     hop_bytes = detector.hop_samples * 2  # signed 16-bit mono
     cooldown = max(0.0, float(audio_cfg.get("cooldown_seconds", 10)))
@@ -244,7 +254,11 @@ def detect_audio_spikes(path, cfg, camera_id, start_time=None):
             if not result or not result["hit"]:
                 continue
             offset = max(0.0, (hops * detector.hop_samples - detector.window_samples) / detector.sample_rate)
+            label = result["label"] or "Noise"
             if offset - last_spike < cooldown:
+                # Same event: keep the strongest detection for the title card.
+                if result["score"] is not None and result["score"] > (spikes[-1][2] or 0):
+                    spikes[-1] = (spikes[-1][0], label, result["score"])
                 continue
             what = (f"RMS={result['rms']:.0f}" if result["score"] is None
                     else f"{result['label']} score={result['score']:.2f}")
@@ -253,7 +267,7 @@ def detect_audio_spikes(path, cfg, camera_id, start_time=None):
                 wall = datetime.fromtimestamp(start_time.timestamp() + offset).astimezone()
                 when = f"{wall.strftime('%d.%m.%Y %H:%M:%S')} ({when})"
             logging.info("[%s] audio event at %s: %s", camera_id, when, what)
-            spikes.append((offset, result["rms"], result["threshold"]))
+            spikes.append((offset, label, result["score"]))
             last_spike = offset
     finally:
         if proc.stdout:
@@ -280,6 +294,15 @@ def merge_highlight_events(events, merge_gap):
     return merged
 
 
+def describe_detections(sources):
+    """e.g. 'Motion, Bark (probability 0.62)' for a set of (label, score) tuples."""
+    best = {}
+    for label, score in sources:
+        best[label] = max(best.get(label) or 0, score or 0) or None
+    order = sorted(best, key=lambda label: (label != "Motion", label))
+    return ", ".join(label if best[label] is None else f"{label} (probability {best[label]:.2f})" for label in order)
+
+
 def format_video_runtime(seconds):
     """Format an original-recording offset as H:MM:SS or M:SS."""
     total = max(0, int(seconds))
@@ -289,8 +312,7 @@ def format_video_runtime(seconds):
 
 
 def probe_video_format(path, cfg):
-    ffmpeg_path = cfg["runtime"].get("ffmpeg_path", "/usr/bin/ffmpeg")
-    ffprobe = str(Path(ffmpeg_path).with_name("ffprobe"))
+    ffprobe = ffmpeg_tool(cfg["runtime"], "ffprobe")
     command = [
         ffprobe, "-v", "error", "-select_streams", "v:0",
         "-show_entries", "stream=width,height,r_frame_rate",
@@ -312,7 +334,7 @@ def probe_video_format(path, cfg):
 
 def check_timeline(path, cfg, max_seconds):
     """Reject files whose timeline is implausibly long (broken camera timestamps)."""
-    ffprobe = str(Path(cfg["runtime"].get("ffmpeg_path", "/usr/bin/ffmpeg")).with_name("ffprobe"))
+    ffprobe = ffmpeg_tool(cfg["runtime"], "ffprobe")
     result = subprocess.run(
         [ffprobe, "-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "json", str(path)],
         capture_output=True, text=True, timeout=60, check=True)
@@ -330,7 +352,7 @@ def make_highlight(session_dir, segments, cfg, output_path):
     min_clip = float(mcfg.get("min_clip_seconds", 8))
     merge_gap = float(mcfg.get("merge_gap_seconds", 5))
     card_seconds = max(0.0, float(mcfg.get("intro_card_seconds", 5)))
-    ffmpeg = cfg["runtime"].get("ffmpeg_path", "/usr/bin/ffmpeg")
+    ffmpeg = ffmpeg_tool(cfg["runtime"], "ffmpeg")
     tempdir = Path(tempfile.mkdtemp(prefix="highlight-", dir=str(session_dir)))
     output_parts = []
     expected_seconds = 0.0
@@ -350,13 +372,13 @@ def make_highlight(session_dir, segments, cfg, output_path):
             audio_start = session_start_time(session_dir)
             audio_spikes = detect_audio_spikes(segment, cfg, session_dir.parent.name, audio_start)
             motion_events = detect_motion_events(segment, cfg)
-            event_windows = [(max(0.0, start - pre), min(duration, end + post), "motion")
+            event_windows = [(max(0.0, start - pre), min(duration, end + post), ("Motion", None))
                              for start, end in motion_events]
-            for offset, _rms, _threshold in audio_spikes:
-                event_windows.append((max(0.0, offset - pre), min(duration, offset + post), "audio"))
+            for offset, label, score in audio_spikes:
+                event_windows.append((max(0.0, offset - pre), min(duration, offset + post), (label, score)))
             merged_events = merge_highlight_events(event_windows, merge_gap)
-            audio_only = sum(1 for _start, _end, sources in merged_events if sources == {"audio"})
-            combined = sum(1 for _start, _end, sources in merged_events if len(sources) > 1)
+            audio_only = sum(1 for _start, _end, sources in merged_events if all(label != "Motion" for label, _ in sources))
+            combined = sum(1 for _start, _end, sources in merged_events if len({label == "Motion" for label, _ in sources}) > 1)
             logging.info("%s: %d motion events, %d audio spikes, %d highlight intervals (%d audio-only, %d combined)",
                          segment.name, len(motion_events), len(audio_spikes), len(merged_events), audio_only, combined)
 
@@ -375,12 +397,15 @@ def make_highlight(session_dir, segments, cfg, output_path):
                     runtime_label = f"Video-Laufzeit {format_video_runtime(recording_offset + clip_start)}"
                     text_file = tempdir / f"card_{clip_num:04d}.txt"
                     text_file.write_text(runtime_label, encoding="utf-8")
+                    detail_file = tempdir / f"card_{clip_num:04d}_detail.txt"
+                    detail_file.write_text(describe_detections(sources), encoding="utf-8")
                     card_path = tempdir / f"card_{clip_num:04d}.mp4"
                     card_command = [
                         ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
                         "-f", "lavfi", "-i", f"color=c=black:s={width}x{height}:r={rate}:d={card_seconds:.3f}",
                         "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
-                        "-vf", f"drawtext=fontcolor=white:fontsize=h/18:x=(w-text_w)/2:y=(h-text_h)/2:textfile='{text_file.as_posix()}'",
+                        "-vf", f"drawtext=fontcolor=white:fontsize=h/18:x=(w-text_w)/2:y=h/2-text_h-h/40:textfile='{text_file.as_posix()}',"
+                        f"drawtext=fontcolor=white:fontsize=h/26:x=(w-text_w)/2:y=h/2+h/40:expansion=none:textfile='{detail_file.as_posix()}'",
                         "-t", f"{card_seconds:.3f}", "-r", rate, "-video_track_timescale", "90000",
                         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
@@ -412,7 +437,7 @@ def make_highlight(session_dir, segments, cfg, output_path):
                     expected_seconds += clip_duration
                     clip_num += 1
                 else:
-                    raise RuntimeError(f"Failed to encode { '+'.join(sorted(sources)) } highlight clip from {segment}: {result.stderr[-1000:]}")
+                    raise RuntimeError(f"Failed to encode {describe_detections(sources)} highlight clip from {segment}: {result.stderr[-1000:]}")
             recording_offset += duration
 
         if not output_parts:
@@ -453,12 +478,49 @@ def network_url_for_path(path, cfg):
     return network_root + "/" + urllib.parse.quote(relative.as_posix(), safe="/")
 
 
-def notify_highlight(row, cfg, telegram):
-    path = Path(row["highlight_path"])
-    network_url = network_url_for_path(path, cfg)
-    text = f"🎬 Kamera-Highlight fertig\nKamera: {row['camera_id']}\nVideo: {path.name}"
-    text += f"\n{network_url}" if network_url else f"\nLokaler NAS-Pfad: {path}"
-    return telegram.send(text)
+def highlight_link(path, cfg):
+    return network_url_for_path(path, cfg) or str(path)
+
+
+def split_message(lines, limit=4000):
+    parts = [""]
+    for line in lines:
+        if parts[-1] and len(parts[-1]) + len(line) + 1 > limit:
+            parts.append("")
+        parts[-1] += ("\n" if parts[-1] else "") + line[:limit]
+    return parts
+
+
+class Report:
+    """One message for the whole run; it is updated after every analyzed video."""
+
+    def __init__(self, telegram, total):
+        self.telegram, self.total, self.message_id = telegram, total, None
+        self.entries = {}
+
+    def lines(self, finished=False):
+        noun = "Video" if self.total == 1 else "Videos"
+        head = (f"Highlight Video Analyse abgeschlossen ({self.total} {noun})." if finished
+                else f"Highlight Video Analyse läuft... {self.total} {noun} zu analysieren.")
+        return [head, ""] + [f"• {label}: {value}" for label, value in self.entries.values()]
+
+    def start(self):
+        self.message_id = self.telegram.send(split_message(self.lines())[0])
+
+    def update(self, key, value):
+        self.entries[key] = (self.entries[key][0], value)
+        if self.message_id is not None:
+            self.telegram.edit(self.message_id, split_message(self.lines())[0])
+
+    def finish(self):
+        """Return True if the complete result reached Telegram."""
+        first, *rest = split_message(self.lines(finished=True))
+        ok = self.message_id is not None and self.telegram.edit(self.message_id, first)
+        if not ok:
+            ok = self.telegram.send(first) is not None
+        for part in rest:
+            ok = self.telegram.send(part) is not None and ok
+        return ok
 
 
 def newest_mtime(directory):
@@ -502,14 +564,20 @@ def cleanup_old_files(db, cfg):
                 and session_dir.parent.parent == recording_root):
             if delete_directory(session_dir, "processed recording"):
                 db.upsert(session_dir, row["camera_id"], sources_deleted_at=now)
-        if highlight_days > 0 and row["highlight_path"] and row["highlight_created_at"]:
-            if now - float(row["highlight_created_at"]) >= highlight_days * 86400:
-                try:
-                    Path(row["highlight_path"]).unlink(missing_ok=True)
-                    logging.info("Deleted expired highlight: %s", row["highlight_path"])
-                    db.upsert(session_dir, row["camera_id"], highlight_path=None)
-                except OSError:
-                    logging.exception("Failed deleting highlight %s", row["highlight_path"])
+    root = Path(cfg["storage"]["network_root_path"])
+    for label, days, patterns in (
+            ("highlight", highlight_days, ["highlights/*/*_highlight.mp4"]),
+            # highlights/*/keep_*: KEEP videos saved before they got their own folder
+            ("KEEP video", float(ccfg.get("keep_video_days", 0)), ["keeps/*/keep_*.mp4", "highlights/*/keep_*.mp4"])):
+        if days <= 0:
+            continue
+        for video in [v for pattern in patterns for v in root.glob(pattern)]:
+            try:
+                if now - video.stat().st_mtime >= days * 86400:
+                    video.unlink()
+                    logging.info("Deleted expired %s: %s", label, video)
+            except OSError:
+                logging.exception("Failed deleting %s", video)
 
     # 2. Leftovers that will never be processed: unfinished or repeatedly failing sessions, KEEP staging.
     if failed_days > 0:
@@ -566,18 +634,15 @@ def main():
 
     # Camera IDs are discovered from recording folders; stream URLs now live in MQTT.
     known_cameras = {p.name for p in recording_root.iterdir() if p.is_dir() and not p.name.startswith(".")}
-    for camera_id in known_cameras:
-        camera_root = recording_root / camera_id
-        if not camera_root.exists():
-            continue
-        for session_dir in sorted(p for p in camera_root.iterdir() if p.is_dir()):
+    pending, unsent = [], []
+    for camera_id in sorted(known_cameras):
+        for session_dir in sorted(p for p in (recording_root / camera_id).iterdir() if p.is_dir()):
             if not (session_dir / "SESSION_STOPPED").exists():
                 continue
             row = db.get(session_dir)
             if row and row["status"] == "done":
-                if row["highlight_path"] and not row["notified_at"]:
-                    if notify_highlight(row, cfg, telegram):
-                        db.upsert(session_dir, camera_id, notified_at=time.time())
+                if row["highlight_path"] and not row["notified_at"] and Path(row["highlight_path"]).is_file():
+                    unsent.append((session_dir, camera_id, Path(row["highlight_path"])))
                 continue
             segments = sorted(session_dir.glob("segment_*.mp4"))
             if not segments and (session_dir / "recording.mp4").is_file():
@@ -585,27 +650,43 @@ def main():
             if not segments:
                 logging.warning("No MP4 recording file found in %s", session_dir)
                 continue
+            pending.append((session_dir, camera_id, segments))
+
+    if pending:
+        report = Report(telegram, len(pending))
+        counts = collections.Counter(camera for _, camera, _ in pending)
+
+        def label(session_dir, camera_id):
+            name = camera_name(cfg, camera_id)
+            return f"{name} ({session_dir.name})" if counts[camera_id] > 1 else name
+
+        for session_dir, camera_id, _ in pending:
+            report.entries[session_dir] = (label(session_dir, camera_id), "⏳")
+        for session_dir, camera_id, path in unsent:  # results an earlier run could not send
+            report.entries[session_dir] = (f"{camera_name(cfg, camera_id)} (früher, {session_dir.name})",
+                                           highlight_link(path, cfg))
+        report.start()
+        done = [(session_dir, camera_id) for session_dir, camera_id, _ in unsent]
+        for session_dir, camera_id, segments in pending:
             db.upsert(session_dir, camera_id, status="processing", last_error=None)
             logging.info("Analyzing %s (%d segments)", session_dir, len(segments))
             try:
-                session_stamp = session_dir.name
-                output = highlights_root / camera_id / f"{camera_id}_{session_stamp}_highlight.mp4"
+                output = highlights_root / camera_id / f"{camera_id}_{session_dir.name}_highlight.mp4"
                 highlight = make_highlight(session_dir, segments, cfg, output)
+                db.upsert(session_dir, camera_id, status="done", analysis_finished_at=time.time(),
+                          highlight_path=str(highlight) if highlight else None,
+                          highlight_created_at=time.time() if highlight else None, last_error=None)
+                report.update(session_dir, highlight_link(highlight, cfg) if highlight else "keine Ereignisse erkannt")
                 if highlight:
-                    db.upsert(session_dir, camera_id, status="done", analysis_finished_at=time.time(),
-                              highlight_path=str(highlight), highlight_created_at=time.time(), last_error=None)
-                    row = db.get(session_dir)
-                    if notify_highlight(row, cfg, telegram):
-                        db.upsert(session_dir, camera_id, notified_at=time.time())
-                else:
-                    db.upsert(session_dir, camera_id, status="done", analysis_finished_at=time.time(),
-                              highlight_path=None, highlight_created_at=None, last_error=None)
-                    if cfg.get("telegram", {}).get("send_no_motion_notice", False):
-                        telegram.send(f"Keine relevanten Bewegungen erkannt: {camera_id}, Sitzung {session_stamp}")
+                    done.append((session_dir, camera_id))
                 logging.info("Finished analysis for %s", session_dir)
             except Exception as exc:
                 logging.exception("Analysis failed for %s", session_dir)
                 db.upsert(session_dir, camera_id, status="failed", last_error=str(exc))
+                report.update(session_dir, "❌ Analyse fehlgeschlagen (siehe Log)")
+        if report.finish():
+            for session_dir, camera_id in done:
+                db.upsert(session_dir, camera_id, notified_at=time.time())
     cleanup_old_files(db, cfg)
 
 

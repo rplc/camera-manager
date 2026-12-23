@@ -9,6 +9,14 @@ import threading
 from concurrent.futures import Future
 
 
+def ffmpeg_tool(runtime, name):
+    """Path of ffmpeg/ffprobe inside runtime.ffmpeg_folder (old key ffmpeg_path still works)."""
+    folder = runtime.get("ffmpeg_folder")
+    if not folder:
+        folder = os.path.dirname(runtime.get("ffmpeg_path", "")) or "/usr/bin"
+    return os.path.join(folder, name)
+
+
 class FinalizationQueue:
     def __init__(self):
         self._queue = queue.Queue()

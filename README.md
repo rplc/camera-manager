@@ -43,14 +43,24 @@ Runs at the end of `analyze_highlights.py` (`cleanup.enabled`).
 | Key | Default | Effect |
 |---|---:|---|
 | `source_video_days` | 7 | Delete the whole session folder this long after analysis |
-| `highlight_video_days` | 0 | 0 = highlights are never deleted (KEEP videos are never touched) |
+| `highlight_video_days` | 0 | Delete highlights in `highlights/` after this many days (0 = never) |
+| `keep_video_days` | 0 | Delete KEEP videos in `keeps/` after this many days (0 = never) |
 | `failed_data_days` | 30 | Delete unfinished/failed sessions and KEEP staging (0 = never) |
 | `log_days` | 7 | Delete `log_dir/*.log*` and FFmpeg ring logs |
 
 The manager's own log goes to journald; limit it with `SystemMaxUse=` in `journald.conf`.
 
+## Telegram commands
+
+Camera names in Telegram messages come from the optional `name` attribute of each camera in the MQTT camera config (fallback: the capitalized `id`).
+
+With `telegram.commands_enabled: true` the manager answers `/videos` in the configured `chat_id`: highlights, KEEP videos and finished recordings, with delete buttons (single or all, each with confirmation). In group chats every member can use it unless `telegram.allowed_user_ids` is set. The bot token must not be polled by any other program.
+
+FFmpeg and ffprobe are taken from `runtime.ffmpeg_folder`, e.g. `/opt/ffmpeg-8.1/bin`.
+
 ## Files
 
+- `telegram_bot.py` – `/videos` command and delete buttons
 - `camera_manager.py` – Main program
 - `finalizer.py` – Central finalization queue and safe MP4 creation
 - `audio_detect.py` – Bark / loudness detection, shared by manager and analyzer
@@ -157,7 +167,7 @@ sudo cp -a ffmpeg-n8.1.4-43-gfc652537fd-linux64-gpl-8.1/. /opt/ffmpeg-8.1/
 Then update the following entry in the Camera Manager's `config.json`:
 
 ```json
-"ffmpeg_path": "/opt/ffmpeg-8.1/bin/ffmpeg"
+"ffmpeg_folder": "/opt/ffmpeg-8.1/bin/ffmpeg"
 ```
 
 The corresponding `ffprobe` path is derived automatically. Make sure that the matching `ffprobe` binary is present in the same directory.
@@ -211,6 +221,7 @@ Example:
   "cameras": [
     {
       "id": "couch",
+      "name": "Couch",
       "video_url": "rtsp://USER:PASSWORD@192.168.5.130/ch0",
       "screenshot_url": "http://192.168.5.130/x/ch0.jpg?token=TOKEN"
     }

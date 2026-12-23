@@ -25,7 +25,8 @@ except ImportError as exc:
     raise SystemExit("Missing paho-mqtt. Install with: pip install 'paho-mqtt>=1.6,<3'") from exc
 
 from audio_detect import create_detector
-from finalizer import FinalizationQueue, concat_ts_segments
+from finalizer import FinalizationQueue, concat_ts_segments, ffmpeg_tool
+from telegram_bot import VideoBot, save_camera_names
 
 
 def utc_now():
@@ -78,7 +79,7 @@ def parse_camera_config(payload):
             sp = urllib.parse.urlsplit(screenshot)
             if sp.scheme not in ("http", "https") or not sp.netloc:
                 raise ValueError(f"camera {cid}: screenshot_url must be an absolute HTTP(S) URL")
-        result[cid] = {"id": cid, "video_url": video, "screenshot_url": screenshot}
+        result[cid] = {"id": cid, "name": str(item.get("name") or "").strip(), "video_url": video, "screenshot_url": screenshot}
     return result
 
 
@@ -199,6 +200,10 @@ class CameraPipeline:
         self.detector = create_detector(audio_cfg) if audio_cfg.get("enabled", False) else None
         self.last_audio_alert = float("-inf")
 
+    @property
+    def display_name(self):
+        return self.camera.get("name") or self.camera_id.capitalize()
+
     def publish(self, client, state, message="", component="camera"):
         self.last_state = state
         topic = f"{self.cfg['mqtt'].get('topic_prefix', 'cameras').strip('/')}/{self.camera_id}"
@@ -219,7 +224,7 @@ class CameraPipeline:
             seg = max(2, int(self.storage.get("ring_segment_seconds", 15)))
             count = max(10, int(self.storage.get("ring_list_size", 48)))
             delete = max(2, int(self.storage.get("ring_delete_threshold", 4)))
-            ffmpeg = self.runtime.get("ffmpeg_path", "/usr/bin/ffmpeg")
+            ffmpeg = ffmpeg_tool(self.runtime, "ffmpeg")
             cmd = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", self.runtime.get("ffmpeg_log_level", "warning")]
             cmd += ffmpeg_input_options(self.camera["video_url"], self.runtime)
             cmd += ["-i", self.camera["video_url"],
@@ -287,7 +292,7 @@ class CameraPipeline:
             title = "🐕 Hundegebell erkannt"
             detail = f"Klasse: {result['label']}; Score: {result['score']:.2f} (Schwelle {result['threshold']:.2f})"
         local_time = datetime.now().astimezone().strftime("%d.%m.%Y %H:%M")
-        msg = f"{title}\nKamera: {self.camera_id}\n{detail}\nZeit: {local_time}"
+        msg = f"{title}\nKamera: {self.display_name}\n{detail}\nZeit: {local_time}"
         logging.info("[%s] audio event: %s", self.camera_id, detail)
         if audio_cfg.get("telegram_enabled", True):
             # Screenshot and Telegram can take many seconds; keep them off the audio thread.
@@ -421,7 +426,7 @@ class CameraPipeline:
             if not session.copied:
                 logging.error("[%s] RECORD has no copied segments (playlist %s, %d entries)",
                               self.camera_id, self.playlist, len(self._playlist_entries()))
-            concat_ts_segments(self.runtime.get("ffmpeg_path", "/usr/bin/ffmpeg"), list(session.copied.values()),
+            concat_ts_segments(ffmpeg_tool(self.runtime, "ffmpeg"), list(session.copied.values()),
                                session.folder/"recording.mp4", session.folder/"recording_concat.txt",
                                float(self.runtime.get("recording_finalize_timeout_seconds", 900)))
             (session.folder/"SESSION_STOPPED").write_text(utc_now()+"\n")
@@ -494,15 +499,15 @@ class CameraPipeline:
                     if done and (self.shutting_down.is_set() or time.monotonic()>hard or self.keep_until<=time.time()):
                         self.keep_collecting=False; collecting=False
                 if collecting: time.sleep(.5)
-            output_dir=Path(self.storage["network_root_path"])/"highlights"/self.camera_id
+            output_dir=Path(self.storage["network_root_path"])/"keeps"/self.camera_id
             output=output_dir/f"keep_{self.camera_id}_{stamp}.mp4"
             self.publish(client,"finalizing","KEEP waiting for finalization","keep")
             ordered=self.finalizer.submit(f"KEEP {self.camera_id}/{stamp}", lambda: concat_ts_segments(
-                self.runtime.get("ffmpeg_path", "/usr/bin/ffmpeg"), list(copied.values()), output,
+                ffmpeg_tool(self.runtime, "ffmpeg"), list(copied.values()), output,
                 staging/"concat.txt", float(self.runtime.get("keep_finalize_timeout_seconds",180)))).result()
             shutil.rmtree(staging,ignore_errors=True)
             url=network_url_for_path(output,self.cfg); self.publish(client,"finished",f"{output}; {len(ordered)} TS segments", "keep")
-            self.telegram.send(f"🎬 KEEP-Video gespeichert\nKamera: {self.camera_id}\nVideo: {output.name}\n{url or output}")
+            self.telegram.send(f"🎬 KEEP-Video gespeichert\nKamera: {self.display_name}\nVideo: {output.name}\n{url or output}")
             logging.info("[%s] KEEP saved: %s",self.camera_id,output)
         except Exception as exc:
             logging.exception("[%s] KEEP failed; staging files kept in %s",self.camera_id,staging); self.publish(client,"error",str(exc),"keep")
@@ -556,7 +561,7 @@ def main():
     with open(args.config,encoding="utf-8") as f: cfg=json.load(f)
     logging.basicConfig(level=getattr(logging,cfg.get("runtime",{}).get("log_level","INFO").upper(),logging.INFO),format="%(asctime)s %(levelname)s %(message)s")
     root=Path(cfg["storage"]["network_root_path"])
-    for p in (root/"recordings",root/"highlights",root/"recordings"/".keep-staging"): p.mkdir(parents=True,exist_ok=True)
+    for p in (root/"recordings",root/"highlights",root/"keeps",root/"recordings"/".keep-staging"): p.mkdir(parents=True,exist_ok=True)
     Path(cfg["storage"]["database_path"]).parent.mkdir(parents=True,exist_ok=True)
     telegram=Telegram(cfg.get("telegram",{})); finalizer=FinalizationQueue(); cameras={}; camera_lock=threading.RLock(); config_queue=queue.Queue(); command_queue=queue.Queue(); desired=None; deferred=set()
     subscribed_topics=set(); subscription_lock=threading.Lock(); recent_commands={}; recent_commands_lock=threading.Lock()
@@ -689,6 +694,7 @@ def main():
     logging.info("Starting Camera Manager; waiting for MQTT camera config v2 on %s",config_topic)
     try:
         client.connect(m["host"],int(m.get("port",1883)),int(m.get("keepalive_seconds",30))); client.loop_start()
+        VideoBot(cfg,stop_all).start()
         next_log_prune=0
         while not stop_all.wait(1):
             if time.monotonic()>=next_log_prune:
@@ -700,7 +706,7 @@ def main():
                 except queue.Empty: break
                 try:
                     parsed=parse_camera_config(raw)
-                    if parsed!=desired: desired=parsed; logging.info("Accepted camera config v2 (%d cameras)",len(parsed))
+                    if parsed!=desired: desired=parsed; save_camera_names(cfg,parsed); logging.info("Accepted camera config v2 (%d cameras)",len(parsed))
                 except Exception as exc: logging.error("Rejected camera config: %s",redact_sensitive_text(exc))
             reconcile()
             for cid,p in list(cameras.items()):
