@@ -25,7 +25,7 @@
     "enabled": true,
     "detector": "yamnet",
     "model_path": "models/yamnet.tflite",
-    "bark_threshold": 0.25,
+    "bark_threshold": 0.3,
     "sample_rate": 8000,
     "analysis_window_seconds": 1.0,
     "minimum_rms": 400,
@@ -52,11 +52,29 @@
     "chat_id": "PUT_CHAT_ID_HERE",
     "commands_enabled": true
   },
+  "alarm": {
+    "debug": false,
+    "pre_seconds": 60,
+    "post_seconds": 60,
+    "max_video_seconds": 900,
+    "arm_delay_seconds": 30,
+    "audio_enabled": true,
+    "audio_minimum_rms": 100,
+    "audio_spike_multiplier": 2.5,
+    "audio_baseline_seconds": 20,
+    "audio_baseline_percentile": 20,
+    "motion_enabled": true,
+    "motion_fps": 4,
+    "motion_fraction_threshold": 0.006,
+    "motion_global_change_threshold": 0.7,
+    "motion_min_frames": 3
+  },
   "cleanup": {
     "enabled": true,
     "source_video_days": 7,
-    "highlight_video_days": 30,
+    "highlight_video_days": 0,
     "keep_video_days": 0,
+    "alarm_video_days": 30,
     "failed_data_days": 30,
     "log_days": 7,
     "log_dir": "logs",
@@ -73,7 +91,7 @@
     "probesize": 20000000,
     "reconnect_initial_seconds": 5,
     "reconnect_max_seconds": 60,
-    "keep_finalize_timeout_seconds": 180,
+    "keep_finalize_timeout_seconds": 900,
     "recording_finalize_timeout_seconds": 900
   }
 }

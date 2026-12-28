@@ -568,7 +568,8 @@ def cleanup_old_files(db, cfg):
     for label, days, patterns in (
             ("highlight", highlight_days, ["highlights/*/*_highlight.mp4"]),
             # highlights/*/keep_*: KEEP videos saved before they got their own folder
-            ("KEEP video", float(ccfg.get("keep_video_days", 0)), ["keeps/*/keep_*.mp4", "highlights/*/keep_*.mp4"])):
+            ("KEEP video", float(ccfg.get("keep_video_days", 0)), ["keeps/*/keep_*.mp4", "highlights/*/keep_*.mp4"]),
+            ("alarm video", float(ccfg.get("alarm_video_days", 0)), ["alarms/*/alarm_*.mp4"])):
         if days <= 0:
             continue
         for video in [v for pattern in patterns for v in root.glob(pattern)]:

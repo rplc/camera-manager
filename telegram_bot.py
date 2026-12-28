@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 
 PAGE_SIZE = 8
-KINDS = {"highlight": "Highlight", "keep": "Keep", "recording": "Aufnahme"}
+KINDS = {"highlight": "Highlight", "keep": "Keep", "alarm": "Alarm", "recording": "Aufnahme"}
 
 
 def _names_file(cfg):
@@ -65,9 +65,9 @@ def scan_videos(cfg):
                       "path": target, "video": video.relative_to(root).as_posix(),
                       "size": stat.st_size, "time": stat.st_mtime})
 
-    for video in [*root.glob("highlights/*/*.mp4"), *root.glob("keeps/*/*.mp4")]:
+    for video in [*root.glob("highlights/*/*.mp4"), *root.glob("keeps/*/*.mp4"), *root.glob("alarms/*/*.mp4")]:
         if not video.name.endswith(".tmp.mp4"):
-            add("keep" if video.name.startswith("keep_") else "highlight", video.parent.name, video, video)
+            add(next((k for k in ("keep", "alarm") if video.name.startswith(k + "_")), "highlight"), video.parent.name, video, video)
     # A recording is its whole session folder; running or failed captures are not offered.
     for video in root.glob("recordings/*/*/recording.mp4"):
         session = video.parent

@@ -24,7 +24,8 @@ try:
 except ImportError as exc:
     raise SystemExit("Missing paho-mqtt. Install with: pip install 'paho-mqtt>=1.6,<3'") from exc
 
-from audio_detect import create_detector
+from alarm import run_video_tap
+from audio_detect import LevelDetector, create_detector
 from finalizer import FinalizationQueue, concat_ts_segments, ffmpeg_tool
 from telegram_bot import VideoBot, save_camera_names
 
@@ -128,6 +129,25 @@ class Telegram:
             return None
         return token, chat
 
+    @staticmethod
+    def _message_id(reply):
+        """Truthy message id on success, otherwise False."""
+        return reply.get("result", {}).get("message_id", True) if reply.get("ok") else False
+
+    def edit(self, message_id, text, photo):
+        """Replace the text of a message (the caption, if it is a photo)."""
+        creds = self._credentials()
+        if not creds: return False
+        token, chat = creds
+        method = "editMessageCaption" if photo else "editMessageText"
+        data = urllib.parse.urlencode({"chat_id": chat, "message_id": message_id, "caption" if photo else "text": text}).encode()
+        try:
+            with urllib.request.urlopen(f"https://api.telegram.org/bot{token}/{method}", data=data, timeout=15) as r:
+                return bool(json.loads(r.read()).get("ok"))
+        except Exception as exc:
+            logging.warning("Telegram edit failed (%s)", type(exc).__name__)
+            return False
+
     def send(self, message):
         creds = self._credentials()
         if not creds:
@@ -137,7 +157,7 @@ class Telegram:
         data = urllib.parse.urlencode({"chat_id": chat, "text": message, "disable_web_page_preview": "true"}).encode()
         try:
             with urllib.request.urlopen(urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=data), timeout=15) as r:
-                return bool(json.loads(r.read()).get("ok"))
+                return self._message_id(json.loads(r.read()))
         except Exception:
             logging.exception("Telegram message failed")
             return False
@@ -154,10 +174,49 @@ class Telegram:
         req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendPhoto", data=body,
                                      headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
         try:
-            with urllib.request.urlopen(req, timeout=25) as r: return bool(json.loads(r.read()).get("ok"))
+            with urllib.request.urlopen(req, timeout=25) as r: return self._message_id(json.loads(r.read()))
         except Exception:
             logging.exception("Telegram photo failed")
             return False
+
+
+def alarm_state_file(cfg):
+    return Path(cfg["storage"]["network_root_path"]) / ".alarm_state.json"
+
+
+def load_alarm_state(cfg):
+    try:
+        state = json.loads(alarm_state_file(cfg).read_text(encoding="utf-8"))
+        return state if isinstance(state, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+ALARM_STATE_LOCK = threading.Lock()
+
+
+def save_alarm_state(cfg, camera_id, armed):
+    """Remember armed cameras, so a restart does not silently disarm them."""
+    with ALARM_STATE_LOCK:
+        state = load_alarm_state(cfg)
+        state[camera_id] = armed
+        try:
+            alarm_state_file(cfg).write_text(json.dumps(state), encoding="utf-8")
+        except OSError as exc:
+            logging.warning("Cannot save alarm state: %s", exc)
+
+
+@dataclass
+class Capture:
+    """A KEEP or ALARM video that is still collecting; every new trigger moves its end."""
+    kind: str
+    start: float
+    until: float
+    max_until: float = float("inf")
+    notifier: threading.Thread | None = None
+    message_id: object = None
+    photo: bool = False
+    text: str = ""
 
 
 @dataclass
@@ -184,10 +243,16 @@ class CameraPipeline:
         self.stderr_thread = None
         self.audio_thread = None
         self.lock = threading.RLock()
-        self.keep_lock = threading.RLock()
-        self.keep_collecting = False  # a KEEP worker is still gathering segments and can be extended
-        self.keep_until = None
-        self.keep_threads = []
+        self.capture_lock = threading.RLock()
+        self.captures = {}  # kind -> Capture that is still collecting
+        self.capture_threads = []
+        self.last_capture_end = {}
+        self.extension_logged = {}
+        self.alarm_cfg = cfg.get("alarm", {})
+        self.alarm_armed = False
+        self.alarm_ready_at = 0.0
+        self.alarm_reset = threading.Event()
+        self.debug_rms = self.debug_motion = self.debug_next = 0.0
         self.shutting_down = threading.Event()
         self.shutdown_requested_at = None
         self.recording = False
@@ -199,6 +264,8 @@ class CameraPipeline:
         audio_cfg = cfg.get("audio", {})
         self.detector = create_detector(audio_cfg) if audio_cfg.get("enabled", False) else None
         self.last_audio_alert = float("-inf")
+        if load_alarm_state(cfg).get(self.camera_id):
+            self._arm()
 
     @property
     def display_name(self):
@@ -234,7 +301,19 @@ class CameraPipeline:
                     "-hls_segment_filename", str(self.directory / "segment_%09d.ts"), str(self.playlist),
                     "-map", "0:a:0", "-vn", "-ac", "1", "-ar", str(self.detector.sample_rate if self.detector else 8000),
                     "-f", "s16le", "pipe:1"]
-            self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, start_new_session=True)
+            video_read, video_write = os.pipe()
+            cmd += ["-map", "0:v:0", "-an", "-c:v", "copy", "-bsf:v", "dump_extra=freq=keyframe",
+                    "-f", "mpegts", f"pipe:{video_write}"]
+            try:
+                self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                             bufsize=0, start_new_session=True, pass_fds=(video_write,))
+            except BaseException:
+                os.close(video_read)
+                raise
+            finally:
+                os.close(video_write)
+            threading.Thread(target=run_video_tap, args=(video_read, ffmpeg, self.alarm_cfg, self._motion_wanted, self._on_motion, self._on_motion_value),
+                             daemon=True, name=f"motion-{self.camera_id}").start()
             def drain_stderr(proc=self.proc, directory=self.directory):
                 for raw in iter(proc.stderr.readline, b""):
                     # Keep reading even if writing fails, otherwise FFmpeg would block.
@@ -251,6 +330,14 @@ class CameraPipeline:
         if detector: detector.reset()
         needed = detector.hop_samples * 2 if detector else 16000
         pending = bytearray()
+        rate = detector.sample_rate if detector else 8000
+        hop = needed / 2 / rate
+        level = LevelDetector({"sample_rate": rate, "analysis_window_seconds": hop,
+                               "minimum_rms": self.alarm_cfg.get("audio_minimum_rms", 800),
+                               "spike_multiplier": self.alarm_cfg.get("audio_spike_multiplier", 2.0),
+                               # Quiet floor, not loud passages: talking must not raise its own threshold.
+                               "baseline_percentile": self.alarm_cfg.get("audio_baseline_percentile", 20),
+                               "baseline_seconds": self.alarm_cfg.get("audio_baseline_seconds", 120)})
         while True:
             chunk = proc.stdout.read(needed - len(pending))
             if not chunk:
@@ -259,6 +346,16 @@ class CameraPipeline:
             if len(pending) < needed:
                 continue
             raw = bytes(pending); pending.clear()
+            if self.alarm_armed and self.alarm_cfg.get("audio_enabled", True):
+                try:
+                    if self.alarm_reset.is_set():
+                        self.alarm_reset.clear(); level.reset()
+                    spike = level.process(raw)
+                    self._alarm_debug(spike)
+                    if spike["hit"]:
+                        self.trigger_alarm(f"Geräusch (RMS {spike['rms']:.0f}, Schwelle {spike['threshold']:.0f})")
+                except Exception:
+                    logging.exception("[%s] alarm audio analysis failed", self.camera_id)
             if not detector or not self.audio_enabled:
                 continue
             try:
@@ -454,81 +551,190 @@ class CameraPipeline:
         logging.info("[%s] AUDIO analysis stopped", self.camera_id)
         self.publish(client, "idle", "Live audio spike analysis disabled", "audio")
 
+    def _arm(self):
+        self.alarm_ready_at = time.time() + float(self.alarm_cfg.get("arm_delay_seconds", 30))
+        self.alarm_reset.set()
+        self.alarm_armed = True
+
+    def start_alarm(self, client):
+        if not self.alarm_armed: self._arm()
+        save_alarm_state(self.cfg, self.camera_id, True)
+        delay = max(0, self.alarm_ready_at - time.time())
+        self.publish(client, "armed", f"Alarm armed, active in {delay:.0f}s", "alarm")
+
+    def stop_alarm(self, client):
+        """Disarm; a video that is already being collected is still finished."""
+        self.alarm_armed = False
+        save_alarm_state(self.cfg, self.camera_id, False)
+        self.publish(client, "idle", "Alarm disarmed", "alarm")
+
+    def _on_motion_value(self, fraction):
+        self.debug_motion = max(self.debug_motion, fraction)
+
+    def _alarm_debug(self, spike):
+        """With alarm.debug, publish the measured peaks every 2 s for tuning."""
+        if not self.alarm_cfg.get("debug", False) or self.mqtt_client is None: return
+        self.debug_rms = max(self.debug_rms, spike["rms"])
+        if time.monotonic() < self.debug_next: return
+        self.debug_next = time.monotonic() + 2
+        topic = f"{self.cfg['mqtt'].get('topic_prefix', 'cameras').strip('/')}/{self.camera_id}/alarm/debug"
+        payload = {"origin": "camera-manager", "component": "alarm", "state": "debug",
+                   "rms": round(self.debug_rms), "rms_threshold": round(spike["threshold"]),
+                   "quiet_floor": round(spike["baseline"]),
+                   "motion": round(self.debug_motion, 4),
+                   "motion_threshold": float(self.alarm_cfg.get("motion_fraction_threshold", 0.006))}
+        self.debug_rms = self.debug_motion = 0.0
+        try: self.mqtt_client.publish(topic, json.dumps(payload), qos=0, retain=False)
+        except Exception: logging.debug("[%s] alarm debug publish failed", self.camera_id)
+
+    def _motion_wanted(self):
+        return self.alarm_armed and bool(self.alarm_cfg.get("motion_enabled", True))
+
+    def _on_motion(self, fraction):
+        self.trigger_alarm(f"Bewegung ({fraction:.0%} des Bildes)")
+
+    def trigger_alarm(self, reason):
+        """Called from the audio and motion threads; must not block."""
+        if not self.alarm_armed or time.time() < self.alarm_ready_at: return
+        self._trigger_capture(self.mqtt_client, "alarm", float(self.alarm_cfg.get("pre_seconds", 60)),
+                              float(self.alarm_cfg.get("post_seconds", 60)), reason)
+
     def request_keep(self, client):
-        now=datetime.now(timezone.utc); pre=max(0,int(self.storage.get("keep_pre_seconds",300))); post=max(1,int(self.storage.get("keep_post_seconds",300)))
-        with self.keep_lock:
+        self._trigger_capture(client, "keep", max(0, int(self.storage.get("keep_pre_seconds", 300))),
+                              max(1, int(self.storage.get("keep_post_seconds", 300))), "MQTT KEEP")
+
+    def _trigger_capture(self, client, kind, pre, post, reason):
+        """Start a KEEP/ALARM video, or move the end of the running one to now + post."""
+        with self.capture_lock:
+            now = time.time()
             if self.shutting_down.is_set():
-                self.publish(client,"error","Service is shutting down","keep"); return
-            if self.keep_collecting:
-                self.keep_until=max(self.keep_until or 0,time.time()+post)
-                self.publish(client,"keeping","Existing KEEP capture extended","keep"); return
-            self.keep_collecting=True; self.keep_until=time.time()+post
-            self.keep_threads=[t for t in self.keep_threads if t.is_alive()]
-            thread=threading.Thread(target=self._keep_worker,args=(client,now.timestamp(),pre),daemon=True,name=f"keep-{self.camera_id}")
-            self.keep_threads.append(thread)
-            self.publish(client,"keeping",f"Saving {pre}s pre-roll and {post}s post-roll","keep")
+                if kind == "keep": self.publish(client, "error", "Service is shutting down", kind)
+                return
+            capture = self.captures.get(kind)
+            if capture and now < capture.max_until:
+                capture.until = max(capture.until, min(now + post, capture.max_until))
+                # Motion fires several times per second: one line per trigger type every 5 s.
+                source = reason.split(" ")[0]
+                if kind == "keep" or now - self.extension_logged.get(source, 0) >= 5:
+                    self.extension_logged[source] = now
+                    limit = " (maximum video length reached)" if capture.until >= capture.max_until else ""
+                    logging.warning("[%s] %s extended until %s: %s%s", self.camera_id, kind.upper(),
+                                    datetime.fromtimestamp(capture.until).strftime("%H:%M:%S"), reason, limit)
+                if kind == "keep": self.publish(client, "keeping", "Existing KEEP capture extended", kind)
+                return
+            # After a length limit the next video continues where the previous one ended.
+            start = max(now - pre, self.last_capture_end.get(kind, 0))
+            if kind == "alarm": self.extension_logged = {reason.split(" ")[0]: now}
+            capture = Capture(kind, start, now + post)
+            if kind == "alarm":
+                capture.max_until = start + float(self.alarm_cfg.get("max_video_seconds", 900))
+                self.last_capture_end[kind] = capture.max_until
+                capture.text = (f"🚨 Einbruchsalarm\nKamera: {self.display_name}\nAuslöser: {reason}\n"
+                                f"Zeit: {datetime.now():%d.%m.%Y %H:%M:%S}")
+                capture.notifier = threading.Thread(target=self._send_alarm_notice, args=(capture,), daemon=True)
+                capture.notifier.start()
+            self.captures[kind] = capture
+            self.capture_threads = [t for t in self.capture_threads if t.is_alive()]
+            thread = threading.Thread(target=self._capture_worker, args=(client, capture, now), daemon=True,
+                                      name=f"{kind}-{self.camera_id}")
+            self.capture_threads.append(thread)
+            if kind == "keep": self.publish(client, "keeping", f"Saving {pre}s pre-roll and {post}s post-roll", kind)
+            else:
+                logging.warning("[%s] ALARM triggered: %s", self.camera_id, reason)
+                self.publish(client, "triggered", reason, kind)
             thread.start()
 
-    def _keep_worker(self,client,trigger_ts,pre):
-        stamp=datetime.fromtimestamp(trigger_ts).strftime("%Y%m%d_%H%M%S")
-        staging=Path(self.storage["network_root_path"])/"recordings"/".keep-staging"/f"{self.camera_id}_{stamp}"
-        copied={}; start=trigger_ts-pre; collecting=True; shutdown_deadline=None
+    def _send_alarm_notice(self, capture):
+        url = self.camera.get("screenshot_url", "")
+        if url:
+            try:
+                image = fetch_screenshot(url, float(self.runtime.get("screenshot_timeout_seconds", 8)))
+                capture.message_id = self.telegram.send_photo(image, capture.text)
+                capture.photo = bool(capture.message_id)
+            except Exception as exc:
+                logging.warning("[%s] alarm screenshot failed (%s)", self.camera_id, type(exc).__name__)
+        if not capture.message_id:
+            capture.message_id = self.telegram.send(capture.text)
+
+    def _finish_alarm_notice(self, capture, result):
+        if capture.notifier: capture.notifier.join(timeout=60)
+        text = f"{capture.text}\n{result}"
+        if not (capture.message_id and self.telegram.edit(capture.message_id, text, capture.photo)):
+            self.telegram.send(text)
+
+    def _capture_worker(self, client, capture, trigger_ts):
+        kind, label = capture.kind, capture.kind.upper()
+        stamp = datetime.fromtimestamp(trigger_ts).strftime("%Y%m%d_%H%M%S")
+        root = Path(self.storage["network_root_path"])
+        staging = root/"recordings"/".keep-staging"/f"{self.camera_id}_{kind}_{stamp}"
+        copied = {}; collecting = True; shutdown_deadline = None
+        # How long to wait past the end for the last segment (e.g. during a reconnect).
+        grace = max(180, int(self.runtime.get("reconnect_max_seconds", 60)) * 2)
         try:
-            staging.mkdir(parents=True,exist_ok=False)
-            hard= time.monotonic()+max(180,int(self.runtime.get("reconnect_max_seconds",60))*2+int(self.storage.get("keep_post_seconds",300)))
+            staging.mkdir(parents=True, exist_ok=False)
             while collecting:
-                with self.keep_lock: target=self.keep_until
+                with self.capture_lock: target = capture.until
                 if self.shutting_down.is_set():
-                    target=min(target,self.shutdown_requested_at)
-                    if shutdown_deadline is None: shutdown_deadline=time.monotonic()+self._segment_wait_seconds()
-                max_end=0
-                for ts,dur,src in self._playlist_entries():
-                    max_end=max(max_end,ts+dur)
-                    if ts+dur<=start or ts>=target: continue
-                    key=self._segment_key(src)
+                    target = min(target, self.shutdown_requested_at)
+                    if shutdown_deadline is None: shutdown_deadline = time.monotonic() + self._segment_wait_seconds()
+                max_end = 0
+                for ts, dur, src in self._playlist_entries():
+                    max_end = max(max_end, ts + dur)
+                    if ts + dur <= capture.start or ts >= target: continue
+                    key = self._segment_key(src)
                     if key is None or key in copied: continue
-                    dest=staging/f"{len(copied):05d}_{src.name}"
-                    if self._copy_segment(src,dest): copied[key]=(ts,dur,dest)
-                done = time.time()>=target and max_end>=target
-                if shutdown_deadline is not None and (not self._stream_alive() or time.monotonic()>=shutdown_deadline):
-                    done=True
-                elif time.monotonic()>hard:
-                    logging.warning("[%s] KEEP wait timeout; finalizing available segments",self.camera_id); done=True
-                with self.keep_lock:
-                    # A KEEP that arrived during this pass extends the capture instead of being lost.
-                    if done and (self.shutting_down.is_set() or time.monotonic()>hard or self.keep_until<=time.time()):
-                        self.keep_collecting=False; collecting=False
+                    dest = staging/f"{len(copied):05d}_{src.name}"
+                    if self._copy_segment(src, dest): copied[key] = (ts, dur, dest)
+                complete = time.time() >= target and max_end >= target
+                stop_waiting = (shutdown_deadline is not None
+                                and (not self._stream_alive() or time.monotonic() >= shutdown_deadline))
+                with self.capture_lock:
+                    overdue = time.time() > capture.until + grace
+                    # A trigger that arrived during this pass extends the capture instead of being lost.
+                    extended = not self.shutting_down.is_set() and capture.until > max(target, time.time())
+                    if stop_waiting or overdue or (complete and not extended):
+                        if overdue: logging.warning("[%s] %s wait timeout; finalizing available segments", self.camera_id, label)
+                        if self.captures.get(kind) is capture:  # not already replaced by a follow-up video
+                            del self.captures[kind]
+                            if kind == "alarm": self.last_capture_end[kind] = target
+                        collecting = False
                 if collecting: time.sleep(.5)
-            output_dir=Path(self.storage["network_root_path"])/"keeps"/self.camera_id
-            output=output_dir/f"keep_{self.camera_id}_{stamp}.mp4"
-            self.publish(client,"finalizing","KEEP waiting for finalization","keep")
-            ordered=self.finalizer.submit(f"KEEP {self.camera_id}/{stamp}", lambda: concat_ts_segments(
+            folder = root/("keeps" if kind == "keep" else "alarms")/self.camera_id
+            output = folder/f"{kind}_{self.camera_id}_{stamp}.mp4"
+            self.publish(client, "finalizing", f"{label} waiting for finalization", kind)
+            ordered = self.finalizer.submit(f"{label} {self.camera_id}/{stamp}", lambda: concat_ts_segments(
                 ffmpeg_tool(self.runtime, "ffmpeg"), list(copied.values()), output,
-                staging/"concat.txt", float(self.runtime.get("keep_finalize_timeout_seconds",180)))).result()
-            shutil.rmtree(staging,ignore_errors=True)
-            url=network_url_for_path(output,self.cfg); self.publish(client,"finished",f"{output}; {len(ordered)} TS segments", "keep")
-            self.telegram.send(f"🎬 KEEP-Video gespeichert\nKamera: {self.display_name}\nVideo: {output.name}\n{url or output}")
-            logging.info("[%s] KEEP saved: %s",self.camera_id,output)
+                staging/"concat.txt", float(self.runtime.get("keep_finalize_timeout_seconds", 900)))).result()
+            shutil.rmtree(staging, ignore_errors=True)
+            url = network_url_for_path(output, self.cfg)
+            self.publish(client, "finished", f"{output}; {len(ordered)} TS segments", kind)
+            if kind == "keep":
+                self.telegram.send(f"🎬 KEEP-Video gespeichert\nKamera: {self.display_name}\nVideo: {output.name}\n{url or output}")
+            else:
+                self._finish_alarm_notice(capture, f"Video: {url or output}")
+            logging.info("[%s] %s saved: %s", self.camera_id, label, output)
         except Exception as exc:
-            logging.exception("[%s] KEEP failed; staging files kept in %s",self.camera_id,staging); self.publish(client,"error",str(exc),"keep")
+            logging.exception("[%s] %s failed; staging files kept in %s", self.camera_id, label, staging)
+            self.publish(client, "error", str(exc), kind)
+            if kind == "alarm": self._finish_alarm_notice(capture, "⚠️ Video konnte nicht erstellt werden (siehe Log)")
         finally:
-            if collecting:
-                with self.keep_lock: self.keep_collecting=False
+            with self.capture_lock:
+                if self.captures.get(kind) is capture: del self.captures[kind]
 
     def busy(self):
-        with self.lock: recording=self.recording or self.record_finalizing
-        with self.keep_lock: keeping=any(t.is_alive() for t in self.keep_threads)
-        return recording or keeping
+        with self.lock: recording = self.recording or self.record_finalizing
+        with self.capture_lock: capturing = any(t.is_alive() for t in self.capture_threads)
+        return recording or capturing
 
     def begin_shutdown(self, client):
-        """Queue the running RECORD and tell KEEP workers to wrap up; the stream keeps running."""
-        with self.keep_lock:
-            self.shutdown_requested_at=time.time(); self.shutting_down.set()
-        self.audio_enabled=False
-        if self.recording: self.stop_recording(client,"Service shutdown")
+        """Queue the running RECORD and tell captures to wrap up; the stream keeps running."""
+        with self.capture_lock:
+            self.shutdown_requested_at = time.time(); self.shutting_down.set()
+        self.audio_enabled = False
+        if self.recording: self.stop_recording(client, "Service shutdown")
 
-    def wait_for_keep(self):
-        with self.keep_lock: threads=list(self.keep_threads)
+    def wait_for_captures(self):
+        with self.capture_lock: threads = list(self.capture_threads)
         for thread in threads: thread.join()
 
     def stop_stream(self):
@@ -545,6 +751,8 @@ class CameraPipeline:
         if self.stderr_thread and self.stderr_thread.is_alive(): self.stderr_thread.join(timeout=3)
 
     def status(self,client):
+        self.publish(client, "armed" if self.alarm_armed else "idle",
+                     "Alarm armed" if self.alarm_armed else "Alarm disarmed", "alarm")
         alive=self.proc is not None and self.proc.poll() is None
         self.publish(client, "buffering" if alive else "error",
                      "Single RTSP stream running" if alive else "RTSP stream not running", "camera")
@@ -561,7 +769,7 @@ def main():
     with open(args.config,encoding="utf-8") as f: cfg=json.load(f)
     logging.basicConfig(level=getattr(logging,cfg.get("runtime",{}).get("log_level","INFO").upper(),logging.INFO),format="%(asctime)s %(levelname)s %(message)s")
     root=Path(cfg["storage"]["network_root_path"])
-    for p in (root/"recordings",root/"highlights",root/"keeps",root/"recordings"/".keep-staging"): p.mkdir(parents=True,exist_ok=True)
+    for p in (root/"recordings",root/"highlights",root/"keeps",root/"alarms",root/"recordings"/".keep-staging"): p.mkdir(parents=True,exist_ok=True)
     Path(cfg["storage"]["database_path"]).parent.mkdir(parents=True,exist_ok=True)
     telegram=Telegram(cfg.get("telegram",{})); finalizer=FinalizationQueue(); cameras={}; camera_lock=threading.RLock(); config_queue=queue.Queue(); command_queue=queue.Queue(); desired=None; deferred=set()
     subscribed_topics=set(); subscription_lock=threading.Lock(); recent_commands={}; recent_commands_lock=threading.Lock()
@@ -626,6 +834,8 @@ def main():
                 elif state=="start_audio": pipeline.start_audio(client)
                 elif state=="stop_audio": pipeline.stop_audio(client)
                 elif state=="keep": pipeline.request_keep(client)
+                elif state=="start_alarm": pipeline.start_alarm(client)
+                elif state=="stop_alarm": pipeline.stop_alarm(client)
                 elif state=="status": pipeline.status(client)
                 else: logging.warning("[%s] ignored unknown command %r",cid,state)
             except Exception:
@@ -646,7 +856,7 @@ def main():
         for p in pipelines:
             try: p.begin_shutdown(client)
             except Exception: logging.exception("[%s] shutdown preparation failed",p.camera_id)
-        for p in pipelines: p.wait_for_keep()
+        for p in pipelines: p.wait_for_captures()
         finalizer.close()  # drains every queued job while the ring buffers are still running
         for p in pipelines: p.stop_stream()
         time.sleep(1)  # let the MQTT thread send the final states

@@ -45,6 +45,7 @@ Runs at the end of `analyze_highlights.py` (`cleanup.enabled`).
 | `source_video_days` | 7 | Delete the whole session folder this long after analysis |
 | `highlight_video_days` | 0 | Delete highlights in `highlights/` after this many days (0 = never) |
 | `keep_video_days` | 0 | Delete KEEP videos in `keeps/` after this many days (0 = never) |
+| `alarm_video_days` | 0 (config: 30) | Delete alarm videos in `alarms/` (0 = never) |
 | `failed_data_days` | 30 | Delete unfinished/failed sessions and KEEP staging (0 = never) |
 | `log_days` | 7 | Delete `log_dir/*.log*` and FFmpeg ring logs |
 
@@ -58,8 +59,37 @@ With `telegram.commands_enabled: true` the manager answers `/videos` in the conf
 
 FFmpeg and ffprobe are taken from `runtime.ffmpeg_folder`, e.g. `/opt/ffmpeg-8.1/bin`.
 
+## KEEP
+
+`keep` saves from `storage.keep_pre_seconds` before the first command until `storage.keep_post_seconds` after the **last** one; every further `keep` moves the end. Videos go to `keeps/<camera>/`.
+
+## Intrusion alarm
+
+Publish `start_alarm` / `stop_alarm` to `cameras/<id>` (same JSON format as the other commands). While armed, motion and loud noises trigger a video in `alarms/<camera>/`, from `pre_seconds` before the first trigger to `post_seconds` after the last one. Telegram gets a screenshot immediately; that message is later edited to include the video link.
+
+The armed state survives restarts (`.alarm_state.json` on the NAS). `stop_alarm` still finishes a video that is already running. Disarm while a vacuum robot or pets are moving around. This is a convenience feature, not a certified alarm system.
+
+| `alarm.` key | Default | Meaning |
+|---|---:|---|
+| `pre_seconds` / `post_seconds` | 60 / 60 | Video before the first and after the last trigger |
+| `max_video_seconds` | 900 | Longer events continue in a new video with a new message |
+| `arm_delay_seconds` | 30 | No triggers right after arming (time to leave) |
+| `audio_enabled` | true | Loudness spikes trigger |
+| `audio_minimum_rms` / `audio_spike_multiplier` | 300 / 2.0 | A sound must exceed both: the minimum, and the quiet floor times the multiplier |
+| `audio_baseline_percentile` | 20 | Part of the window that counts as the quiet floor |
+| `debug` | false | Publish measured values to `cameras/<id>/alarm/debug` every 2 s while armed |
+| `audio_baseline_seconds` | 120 | Window for the normal noise level |
+| `motion_enabled` | true | Picture changes trigger |
+| `motion_fps` | 4 | Analyzed frames per second |
+| `motion_fraction_threshold` | 0.006 | Changed image share that counts as motion |
+| `motion_global_change_threshold` | 0.7 | Above this it is a light change, not motion |
+| `motion_min_frames` | 3 | Consecutive frames required |
+
+Motion detection decodes a local copy of the video from the existing FFmpeg process (no second camera connection) and needs OpenCV/NumPy from `requirements.txt`. Command states: `armed`, `idle`, `triggered`, `finalizing`, `finished`, `error` (component `alarm`).
+
 ## Files
 
+- `alarm.py` – Live motion detection for the intrusion alarm
 - `telegram_bot.py` – `/videos` command and delete buttons
 - `camera_manager.py` – Main program
 - `finalizer.py` – Central finalization queue and safe MP4 creation
