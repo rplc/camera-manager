@@ -25,7 +25,7 @@
     "enabled": true,
     "detector": "yamnet",
     "model_path": "models/yamnet.tflite",
-    "bark_threshold": 0.3,
+    "bark_threshold": 0.25,
     "sample_rate": 8000,
     "analysis_window_seconds": 1.0,
     "minimum_rms": 400,
@@ -72,7 +72,7 @@
   "cleanup": {
     "enabled": true,
     "source_video_days": 7,
-    "highlight_video_days": 0,
+    "highlight_video_days": 30,
     "keep_video_days": 0,
     "alarm_video_days": 30,
     "failed_data_days": 30,
@@ -91,7 +91,7 @@
     "probesize": 20000000,
     "reconnect_initial_seconds": 5,
     "reconnect_max_seconds": 60,
-    "keep_finalize_timeout_seconds": 900,
+    "keep_finalize_timeout_seconds": 180,
     "recording_finalize_timeout_seconds": 900
   }
 }
